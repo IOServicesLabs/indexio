@@ -247,7 +247,17 @@ mod tests {
 
     #[test]
     fn varint_roundtrip() {
-        for v in [0u64, 1, 127, 128, 255, 300, 16384, u32::MAX as u64, u64::MAX >> 1] {
+        for v in [
+            0u64,
+            1,
+            127,
+            128,
+            255,
+            300,
+            16384,
+            u32::MAX as u64,
+            u64::MAX >> 1,
+        ] {
             let mut buf = Vec::new();
             write_varint(&mut buf, v);
             let mut pos = 0;
@@ -268,7 +278,10 @@ mod tests {
 
     #[test]
     fn postings_empty_and_single() {
-        assert_eq!(decode_postings(&encode_postings(&[])), Vec::<(u32, Vec<u32>)>::new());
+        assert_eq!(
+            decode_postings(&encode_postings(&[])),
+            Vec::<(u32, Vec<u32>)>::new()
+        );
         let one = vec![(42u32, vec![0u32, 1, 2])];
         assert_eq!(decode_postings(&encode_postings(&one)), one);
     }

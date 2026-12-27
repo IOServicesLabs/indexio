@@ -1,20 +1,18 @@
 //! Global content-addressed store for `ExtractedArtifact`s.
 //!
-//! Layout: `<dir>/v2/<hex[0..2]>/
+//! Layout: `<dir>/v3/<hex[0..2]>/
 //! <hex[2..]>`, one file per blob: a 4-byte magic then the zstd frame of the
-//! bincode-serialized `ExtractedArtifact`. A language whose extraction
-//! generation is above 0 (`indexio_symbols::generation`) keys its entries
-//! `<hex[2..]>.g<N>`, so a newer extractor never reuses an older build's
-//! artifact for the same content. The CAS dedups *extraction work*
-//! (grams + tree-sitter) across repos, branches and forks — file content
-//! itself is not stored here (it lives in shards).
+//! bincode-serialized `ExtractedArtifact` (with graph facts). A language
+//! whose extraction generation is above 0 (`indexio_symbols::generation`)
+//! keys its entries `<hex[2..]>.g<N>`, so a newer extractor never reuses an
+//! older build's artifact for the same content. The CAS dedups *extraction
+//! work* (grams + tree-sitter) across repos, branches and forks — file
+//! content itself is not stored here (it lives in shards).
 //!
-//! The old layout (`<dir>/<hh>/<rest>`, raw bincode with per-occurrence
-//! gram positions) averaged ~100 KB per blob — 7× the compressed content
-//! it described. Those entries cannot be parsed by the position-free
-//! artifact type, so `open` sweeps the legacy fan-out directories once; the
-//! CAS is a cache, and a swept entry costs one re-extraction of that blob
-//! the next time it is seen.
+//! `open` sweeps only the pre-v2 `<dir>/<hh>/` fan-out (raw bincode with
+//! per-occurrence gram positions). `<dir>/v2/` is left untouched because
+//! concurrently running 0.1.15 servers sharing the data dir still read and
+//! write it; v3 never reads `v2`, and `stats` counts only `v3` entries.
 //!
 //! Concurrency: `get`/`put` take `&self` and are safe to call from multiple
 //! threads (rayon extraction pool). `put` writes a uniquely-named temp file
@@ -36,15 +34,15 @@ const MAGIC: &[u8; 4] = b"CAS2";
 /// zstd level for entries: fast, and bincode's length prefixes fold away.
 const ZSTD_LEVEL: i32 = 3;
 /// Versioned subdirectory holding the fan-out.
-const LAYOUT: &str = "v2";
+const LAYOUT: &str = "v3";
 
 pub struct Cas {
     dir: PathBuf,
 }
 
 impl Cas {
-    /// Open (creating if needed) the CAS rooted at `dir`; sweeps an old
-    /// layout found there.
+    /// Open (creating if needed) the CAS rooted at `dir`; sweeps the pre-v2
+    /// hex fan-out found there, leaving `v2` and `v3` intact.
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir.join(LAYOUT))?;
         Self::sweep_legacy(dir);
@@ -54,7 +52,8 @@ impl Cas {
     }
 
     /// Remove the legacy `<dir>/<hh>/` fan-out (two lowercase hex chars) if
-    /// present. Best effort, logged once.
+    /// present. `v2` is kept for running 0.1.15 binaries. Best effort, logged
+    /// once.
     fn sweep_legacy(dir: &Path) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         let mut removed = 0usize;
@@ -71,7 +70,7 @@ impl Cas {
         }
     }
 
-    fn entry_path(&self, id: &BlobId, lang: Lang) -> PathBuf {
+    pub(crate) fn entry_path(&self, id: &BlobId, lang: Lang) -> PathBuf {
         let hex = id.hex();
         let sub = self.dir.join(LAYOUT).join(&hex[..2]);
         match indexio_symbols::generation(lang) {
@@ -105,14 +104,24 @@ impl Cas {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = sub.join(format!(".put-{}-{n}", std::process::id()));
         fs::write(&tmp, &bytes)?;
-        // POSIX rename atomically replaces an existing destination.
-        // (Windows can't; remove first — best effort.)
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_file(&path);
+        // rename atomically replaces an existing destination on POSIX and
+        // Windows (MoveFileEx with REPLACE_EXISTING). On Windows a concurrent
+        // reader or virus scanner can transiently block the replace; retry
+        // briefly rather than unlinking first (which opens a miss window).
+        let mut attempt = 0u32;
+        loop {
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 20 {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2 * u64::from(attempt)));
+                }
+            }
         }
-        fs::rename(&tmp, &path)?;
-        Ok(())
     }
 
     /// (entry count, total bytes) — used by `indexio cas-stats`.

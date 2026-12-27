@@ -25,9 +25,46 @@ pub mod kind {
     pub const CALL_POST: u32 = 9;
     pub const TOMBSTONES: u32 = 10;
     pub const META: u32 = 11;
+    pub const GRAPH_DOC: u32 = 12;
+    pub const REF_FST: u32 = 13;
+    pub const REF_POST: u32 = 14;
+    pub const IMPORT_FST: u32 = 15;
+    pub const IMPORT_POST: u32 = 16;
+    pub const SYMBOL_ID_FST: u32 = 17;
+    pub const SYMBOL_ID_POST: u32 = 18;
+    pub const CASEFOLD_NGRAM_FST: u32 = 19;
+    pub const CASEFOLD_NGRAM_POST: u32 = 20;
+    pub const COMPILER_DOC: u32 = 21;
+    pub const COMPILER_SYMBOL_FST: u32 = 22;
+    pub const COMPILER_SYMBOL_POST: u32 = 23;
+    pub const SERVICE_DOC: u32 = 24;
+    pub const COMPILER_REF_FST: u32 = 25;
+    pub const COMPILER_REF_POST: u32 = 26;
     /// Upper bound for indexing the section table by kind.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 27;
 }
+
+/// Doc flag in the DOCS record: the document has graph facts (GRAPH_DOC holds
+/// a real FileGraph for it and REF/IMPORT postings may point into it). Clear
+/// for legacy documents, whose GRAPH_DOC slot holds a default FileGraph.
+pub const DOC_FLAG_HAS_GRAPH: u16 = 1;
+
+/// Doc flag qualifying `DOC_FLAG_HAS_GRAPH`: this doc's GRAPH_DOC slot holds
+/// one independent zstd frame of the bincode `FileGraph`, not raw bincode.
+/// Clear with `HAS_GRAPH` set means a raw (uncompressed) bincode slot, as
+/// written before per-doc compression. Never set when `HAS_GRAPH` is clear.
+pub const DOC_FLAG_GRAPH_ZSTD: u16 = 1 << 1;
+/// Doc flag: doc carries a `CompilerDoc` slot in COMPILER_DOC and may appear
+/// in COMPILER_SYMBOL postings. Clear for docs without compiler facts.
+pub const DOC_FLAG_HAS_COMPILER: u16 = 1 << 2;
+/// Doc flag qualifying `DOC_FLAG_HAS_COMPILER`: slot is one zstd frame of
+/// bincode `CompilerDoc`; clear means raw bincode. Never set without HAS_COMPILER.
+pub const DOC_FLAG_COMPILER_ZSTD: u16 = 1 << 3;
+/// Doc flag: doc carries opaque UTF-8 service JSON bytes in SERVICE_DOC.
+pub const DOC_FLAG_HAS_SERVICE: u16 = 1 << 4;
+/// Doc flag qualifying `DOC_FLAG_HAS_SERVICE`: slot is one zstd frame of the
+/// raw JSON bytes; clear means raw JSON bytes. Never set without HAS_SERVICE.
+pub const DOC_FLAG_SERVICE_ZSTD: u16 = 1 << 5;
 
 /// Doc record size. The field list
 /// (16+4+4+4+2+2+8+4+4) sums to 48 bytes; see crate docs.

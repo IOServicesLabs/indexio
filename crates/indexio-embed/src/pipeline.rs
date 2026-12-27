@@ -29,7 +29,7 @@ use indexio_index::ShardSet;
 
 use crate::bm25::{Bm25Set, Bm25Writer};
 use crate::embed::Embedder;
-use crate::index::{RowMeta, SegmentWriter, VecIndex, VecSet};
+use crate::index::{IndexOptions, RowMeta, SegmentWriter, VecIndex, VecSet};
 use crate::spool::Spool;
 use crate::store::{chunk_hash, EmbedCas};
 
@@ -93,14 +93,53 @@ struct Work {
 }
 
 /// Every visible doc of `repo`, or only the docs at `paths` when given.
+/// `ShardSet::visible_for_repo` guarantees the exact `visible_docs` filtered
+/// order without materializing or scanning the other repos' docs.
 fn repo_docs(shards: &ShardSet, repo: &str, paths: Option<&HashSet<String>>) -> Vec<Doc> {
-    shards
-        .visible_docs()
-        .into_iter()
-        .filter(|(si, _, dm)| {
-            paths.is_none_or(|p| p.contains(&dm.path)) && doc_repo(shards, *si, dm.repo_id) == repo
-        })
-        .collect()
+    shards.visible_for_repo(repo, paths)
+}
+
+/// Opt-in switch for chunking graph-backed shards from stored `FileGraph`
+/// spans instead of re-parsing with tree-sitter. Exact value `"1"`; default off.
+pub const GRAPH_CHUNKS_ENV: &str = "INDEXIO_GRAPH_CHUNKS";
+
+/// Whether `INDEXIO_GRAPH_CHUNKS=1` is set (read by chunking passes and usable
+/// by debug/stats surfaces without duplicating env parsing).
+pub fn graph_chunks_enabled() -> bool {
+    std::env::var(GRAPH_CHUNKS_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Exact non-None condition of `chunk_from_graph` inside `chunks_with_graph`:
+/// with at least one such span `chunks_with_graph` never falls back to `chunks`
+/// (and never invokes tree-sitter). Short/whitespace files also never parse.
+fn graph_has_usable_span(g: &indexio_types::FileGraph, content_len: usize) -> bool {
+    g.nodes
+        .iter()
+        .any(|n| (n.start_byte as usize) < (n.end_byte as usize) && (n.end_byte as usize) <= content_len)
+}
+
+#[cfg(test)]
+static LEGACY_CHUNKER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Chunk one doc with legacy semantics by default; with `use_graph` and a
+/// usable stored graph, chunk from `file_graph` via `chunks_with_graph`.
+fn chunk_doc_recs(
+    shards: &ShardSet,
+    si: usize,
+    docid: u32,
+    dm: &indexio_types::DocMeta,
+    content: &[u8],
+    max_chars: usize,
+    use_graph: bool,
+) -> Vec<indexio_symbols::chunking::ChunkRec> {
+    if use_graph && shards.has_graph(si, docid) {
+        if let Some(g) = shards.file_graph(si, docid).filter(|g| graph_has_usable_span(g, content.len())) {
+            return indexio_symbols::chunks_with_graph(dm.lang, &dm.path, content, max_chars, &g);
+        }
+    }
+    #[cfg(test)]
+    LEGACY_CHUNKER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    indexio_symbols::chunking::chunks(dm.lang, &dm.path, content, max_chars)
 }
 
 /// Source text chunked at a time, and docs: the chunks of a repo used to
@@ -129,12 +168,21 @@ fn next_batch(docs: &[Doc]) -> usize {
 
 /// Chunk `docs` (parallel per doc): the chunks of each doc, in doc order.
 fn chunk_docs(shards: &ShardSet, docs: &[Doc], max_chars: usize) -> anyhow::Result<Vec<Vec<Work>>> {
+    chunk_docs_with(shards, docs, max_chars, graph_chunks_enabled())
+}
+
+fn chunk_docs_with(
+    shards: &ShardSet,
+    docs: &[Doc],
+    max_chars: usize,
+    use_graph: bool,
+) -> anyhow::Result<Vec<Vec<Work>>> {
     docs.par_iter()
         .map(|(si, docid, dm)| {
             let content = shards
                 .content(*si, *docid)
                 .with_context(|| format!("read content of {}", dm.path))?;
-            Ok(indexio_symbols::chunking::chunks(dm.lang, &dm.path, &content, max_chars)
+            Ok(chunk_doc_recs(shards, *si, *docid, dm, &content, max_chars, use_graph)
                 .into_iter()
                 .map(|c| Work {
                     hash: chunk_hash(c.text.as_bytes()),
@@ -177,11 +225,16 @@ const QUEUED: u32 = u32::MAX - 1;
 struct PlaneWriter {
     vec: SegmentWriter,
     bm25: Bm25Writer,
+    index_opts: IndexOptions,
 }
 
 impl PlaneWriter {
     fn new(data_dir: &Path, dim: usize) -> anyhow::Result<Self> {
-        Ok(PlaneWriter { vec: SegmentWriter::new(&vec_dir(data_dir), dim)?, bm25: Bm25Writer::new(&bm25_dir(data_dir)) })
+        Ok(PlaneWriter {
+            vec: SegmentWriter::new(&vec_dir(data_dir), dim)?,
+            bm25: Bm25Writer::new(&bm25_dir(data_dir)),
+            index_opts: IndexOptions::default(),
+        })
     }
 
     /// Rows written so far.
@@ -189,7 +242,8 @@ impl PlaneWriter {
         self.vec.rows()
     }
 
-    /// Write the pair: BM25 first, the vector file last (the commit).
+    /// Write the pair: BM25 first, the vector file last (the commit), then
+    /// the vector segment's HNSW sidecar when above threshold.
     fn commit(self, seg: &Path, bseg: &Path) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.vec.rows() == self.bm25.rows(),
@@ -197,8 +251,8 @@ impl PlaneWriter {
             self.vec.rows(),
             self.bm25.rows()
         );
-        let PlaneWriter { vec, bm25 } = self;
-        create_pair(seg, bseg, |p| vec.finish(p), |p| bm25.finish(p))
+        let PlaneWriter { vec, bm25, index_opts } = self;
+        create_pair(seg, bseg, |p| vec.finish_with_options(p, &index_opts), |p| bm25.finish(p))
     }
 }
 
@@ -920,6 +974,7 @@ fn embed_incremental_inner(
         repos = repos.len(),
         tombstoned = doomed.len(),
         appended,
+        graph_chunks = graph_chunks_enabled(),
         segment_ms = build_ms as u64,
         total_ms = t_all.elapsed().as_millis() as u64,
         "embed incremental"
@@ -933,7 +988,9 @@ fn embed_incremental_inner(
 /// Full rebuild of the semantic plane for `repos` (every other repo's rows
 /// are dropped): chunk everything, embed CAS misses, write ONE fresh
 /// segment for vec + BM25, remove the old segments. Used by the first
-/// embed, `indexio embed --all` and model rebuilds.
+/// embed, explicit full rebuilds ([`embed_all`]), `--rebuild-model` (which
+/// clears segments first) and model-drift rebuilds ([`reembed_due`]); warm
+/// `indexio embed --all` runs incrementally via [`embed_all_with`].
 ///
 /// Rows go to the segment writers as each repo is embedded: what is held
 /// is a batch of chunks, a round of vectors and the writers' buffers, not
@@ -989,6 +1046,7 @@ pub fn rebuild_all(
     info!(
         repos = repos.len(),
         rows,
+        graph_chunks = graph_chunks_enabled(),
         build_ms = build_ms as u64,
         "embed full rebuild"
     );
@@ -1202,25 +1260,36 @@ pub fn embed_repo_with(
 }
 
 /// Full rebuild for every repo with visible docs in the shard set — one
-/// fresh segment for the whole fleet (the weekly/cron path).
+/// fresh segment for the whole fleet. Used by explicit whole-plane rebuild
+/// callers (admin endpoint, model-drift maintenance `reembed_due`, initial
+/// sync embed); `indexio embed --all` goes through [`embed_all_with`], which
+/// carries unchanged files incrementally on warm runs.
 pub fn embed_all(
     shards: &ShardSet,
     data_dir: &Path,
     embedder: &dyn Embedder,
 ) -> anyhow::Result<Vec<EmbedReport>> {
-    embed_all_with(shards, data_dir, embedder, MAX_CHARS)
+    let repos: Vec<String> = repos_of(shards).into_iter().collect();
+    if repos.is_empty() {
+        return Ok(Vec::new());
+    }
+    rebuild_all(shards, data_dir, &repos, embedder, MAX_CHARS)
 }
 
 /// Repos with visible docs in the shard set, sorted.
 fn repos_of(shards: &ShardSet) -> BTreeSet<String> {
-    let mut repos: BTreeSet<String> = BTreeSet::new();
-    for (si, _, dm) in shards.visible_docs() {
-        repos.insert(doc_repo(shards, si, dm.repo_id));
-    }
-    repos
+    shards.visible_repos().into_iter().collect()
 }
 
-/// `embed_all` with a caller-chosen chunk size cap (see [`embed_repo_with`]).
+/// All-repos embed with a caller-chosen chunk size cap (`indexio embed --all`):
+/// a full [`rebuild_all`] when the semantic plane does not exist yet (first
+/// embed, or `--rebuild-model` after `clear_segments`), when model drift makes
+/// `reembed_due` true, or ONCE when a stateful (`texts_seen`) model owns a plane
+/// built only by incremental passes so far and has no `.built` baseline stamp
+/// yet. Otherwise an incremental pass over all visible repos carries unchanged
+/// files' rows instead of embedding them again (and writes no segment at all
+/// when nothing changed). This never wipes the model or its CAS namespace, and
+/// never stamps existing vectors without rebuilding them.
 pub fn embed_all_with(
     shards: &ShardSet,
     data_dir: &Path,
@@ -1231,7 +1300,19 @@ pub fn embed_all_with(
     if repos.is_empty() {
         return Ok(Vec::new());
     }
-    rebuild_all(shards, data_dir, &repos, embedder, max_chars)
+    let model_id = embedder.model_id();
+    let texts_seen = embedder.texts_seen();
+    let has_plane = plane_exists(data_dir, model_id);
+    let has_stamp = built_stamp_path(&vec_dir(data_dir), model_id).exists();
+    // Stateless embedders never get a baseline stamp (their `rebuild_all` does
+    // not write one either), so they must not be rebuilt repeatedly here.
+    let baseline_migration = has_plane && !has_stamp && texts_seen.is_some();
+    let full = !has_plane || baseline_migration || reembed_due(data_dir, model_id, texts_seen);
+    if full {
+        rebuild_all(shards, data_dir, &repos, embedder, max_chars)
+    } else {
+        embed_repos_with(shards, data_dir, &repos, embedder, max_chars)
+    }
 }
 
 
@@ -1281,20 +1362,15 @@ mod reference {
         max_chars: usize,
         paths: Option<&HashSet<String>>,
     ) -> anyhow::Result<Vec<Work>> {
-        let docs: Vec<(usize, u32, indexio_types::DocMeta)> = shards
-            .visible_docs()
-            .into_iter()
-            .filter(|(si, _, dm)| {
-                paths.is_none_or(|p| p.contains(&dm.path)) && doc_repo(shards, *si, dm.repo_id) == repo
-            })
-            .collect();
+        let docs: Vec<(usize, u32, indexio_types::DocMeta)> = shards.visible_for_repo(repo, paths);
+        let use_graph = graph_chunks_enabled();
         let per_doc: Vec<anyhow::Result<Vec<Work>>> = docs
             .par_iter()
             .map(|(si, docid, dm)| {
                 let content = shards
                     .content(*si, *docid)
                     .with_context(|| format!("read content of {}", dm.path))?;
-                Ok(indexio_symbols::chunking::chunks(dm.lang, &dm.path, &content, max_chars)
+                Ok(chunk_doc_recs(shards, *si, *docid, dm, &content, max_chars, use_graph)
                     .into_iter()
                     .map(|c| {
                         let hash = chunk_hash(c.text.as_bytes());
@@ -2633,6 +2709,821 @@ mod tests {
             assert_same_planes(&old, &new);
             assert!(new[1].outcome.contains("the probe refuses"), "{}", new[1].outcome);
             assert_eq!(new[2].vec.len(), 1, "a failed pass wrote a segment");
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            EnvVarGuard { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            EnvVarGuard { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn reshard_with_docs(dir: &Path, old: ShardSet, docs: &[(u32, String, Vec<u8>)]) -> ShardSet {
+        drop(old);
+        for f in std::fs::read_dir(dir.join("shards")).unwrap() {
+            let p = f.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("cidx") {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        let refs: Vec<(u32, &str, &[u8])> =
+            docs.iter().map(|(r, p, b)| (*r, p.as_str(), b.as_slice())).collect();
+        build_shardset(dir, &["r1", "r2"], &refs)
+    }
+
+    /// End-to-end production pipeline: rebuild_all and incremental deltas write
+    /// v3 int8 segments that build, persist, reload and actually query their HNSW
+    /// sidecars above INDEXIO_HNSW_THRESHOLD; small deltas stay flat; sidecars
+    /// respect tombstones and compaction and leave no stale sidecars behind.
+    #[test]
+    fn production_v3_pipeline_uses_and_reloads_hnsw_sidecars() {
+        let _env = EnvVarGuard::set(crate::index::HNSW_THRESHOLD_ENV, "80");
+        assert_eq!(IndexOptions::default().hnsw_threshold, 80, "env threshold honored");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        let mut docs_v1: Vec<(u32, String, Vec<u8>)> = (0..150)
+            .map(|i| (0, format!("src/r1_{i}.rs"), format!("pub fn alpha_{i}(x: i32) -> i32 {{ x + {i} }}\n").into_bytes()))
+            .chain((0..30).map(|i| {
+                (1, format!("src/r2_{i}.rs"), format!("pub fn beta_{i}(y: i32) -> i32 {{ y * {i} }}\n").into_bytes())
+            }))
+            .collect();
+        let refs1: Vec<(u32, &str, &[u8])> =
+            docs_v1.iter().map(|(r, p, b)| (*r, p.as_str(), b.as_slice())).collect();
+        let shards1 = build_shardset(dir, &["r1", "r2"], &refs1);
+        let e = HashEmbedder::new(128);
+        let model = e.model_id();
+
+        rebuild_all(&shards1, dir, &["r1".to_string(), "r2".to_string()], &e, MAX_CHARS).unwrap();
+        let segs1 = crate::index::segment_paths(&vec_dir(dir), model);
+        assert_eq!(segs1.len(), 1);
+        assert_eq!(&std::fs::read(&segs1[0]).unwrap()[..8], b"CIVEC003");
+        let rows1 = VecIndex::open_segment(&segs1[0]).unwrap().raw_len();
+        assert!(rows1 >= 80, "initial segment above test threshold: {rows1}");
+        assert!(crate::index::segment_hnsw_path(&segs1[0]).exists());
+        {
+            let seg = VecIndex::open_segment(&segs1[0]).unwrap();
+            assert!(seg.quant_hnsw.is_some(), "rebuilt v3 segment loaded HNSW");
+            let q = e.embed(&["pub fn alpha_7".to_string()]).unwrap().remove(0);
+            assert_eq!(seg.ann_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+            seg.search(&q, 10);
+            assert_eq!(seg.ann_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+
+        // Incremental change to 100 files of r1 -> large delta segment (>= 80 rows) with sidecar.
+        for d in docs_v1.iter_mut().filter(|(r, p, _)| *r == 0 && p.starts_with("src/r1_")) {
+            let idx_num: usize = d.1.trim_start_matches("src/r1_").trim_end_matches(".rs").parse().unwrap();
+            if idx_num < 100 {
+                d.2 = format!("pub fn gamma_{idx_num}(x: i32) -> i32 {{ x * {idx_num} + 3 }}\n").into_bytes();
+            }
+        }
+        let shards2 = reshard_with_docs(dir, shards1, &docs_v1);
+        embed_repos_with(&shards2, dir, &["r1".to_string()], &e, MAX_CHARS).unwrap();
+        let segs2 = crate::index::segment_paths(&vec_dir(dir), model);
+        assert_eq!(segs2.len(), 2);
+        let delta_rows = VecIndex::open_segment(&segs2[1]).unwrap().raw_len();
+        assert!(delta_rows >= 80, "delta segment above test threshold: {delta_rows}");
+        assert!(crate::index::segment_hnsw_path(&segs2[1]).exists());
+        assert!(VecIndex::open_segment(&segs2[1]).unwrap().quant_hnsw.is_some());
+
+        // Tiny change (3 files) -> small delta stays flat, no sidecar.
+        for d in docs_v1.iter_mut().filter(|(_, p, _)| p == "src/r1_5.rs" || p == "src/r1_6.rs" || p == "src/r1_7.rs") {
+            d.2.extend_from_slice(b"// tiny\n");
+        }
+        let shards3 = reshard_with_docs(dir, shards2, &docs_v1);
+        embed_repos_with(&shards3, dir, &["r1".to_string()], &e, MAX_CHARS).unwrap();
+        let segs3 = crate::index::segment_paths(&vec_dir(dir), model);
+        assert_eq!(segs3.len(), 3);
+        assert!(!crate::index::segment_hnsw_path(&segs3[2]).exists(), "small delta has no sidecar");
+        assert!(VecIndex::open_segment(&segs3[2]).unwrap().quant_hnsw.is_none());
+
+        // VecSet over all three segments: ANN segments searched via HNSW, tombstones honored.
+        {
+            let mut set = VecSet::open(&vec_dir(dir), model).unwrap().unwrap();
+            assert_eq!(set.segments().iter().filter(|s| s.quant_hnsw.is_some()).count(), 2);
+            let counts: Vec<usize> = set.segments().iter().map(|s| s.ann_queries.load(std::sync::atomic::Ordering::Relaxed)).collect();
+            let q = e.embed(&["gamma_42".to_string()]).unwrap().remove(0);
+            let hits = set.search(&q, 10);
+            assert_eq!(hits.len(), 10);
+            for (i, s) in set.segments().iter().enumerate() {
+                let after = s.ann_queries.load(std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(after - counts[i], usize::from(s.quant_hnsw.is_some()));
+            }
+            let scoped = set.search_repo(&q, 10, "r2");
+            let filtered = set.search_where(&q, 10, &|m| m.repo == "r2");
+            assert_eq!(scoped, filtered, "repo search agrees with filtered search");
+            assert!(scoped.iter().all(|(g, _)| set.row_meta(*g).repo == "r2"));
+
+            let gone = set.delete_where(|m| m.path == "src/r1_42.rs");
+            assert!(gone > 0);
+            set.save_tombstones().unwrap();
+        }
+        drop(shards3);
+
+        // Reopen from disk fresh (no live Arcs): sidecars reload, tombstones still excluded.
+        {
+            let set = VecSet::open(&vec_dir(dir), model).unwrap().unwrap();
+            assert!(set.segments()[0].quant_hnsw.is_some() && set.segments()[1].quant_hnsw.is_some());
+            let q = e.embed(&["gamma_42".to_string()]).unwrap().remove(0);
+            for s in set.segments().iter().filter(|s| s.quant_hnsw.is_some()) {
+                assert_eq!(s.ann_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
+            let hits = set.search(&q, 10);
+            assert_eq!(hits.len(), 10);
+            assert!(hits.iter().all(|(g, _)| !set.is_deleted(*g)));
+            for s in set.segments().iter().filter(|s| s.quant_hnsw.is_some()) {
+                assert!(s.ann_queries.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            }
+        }
+
+        // Compaction merges all segments into one v3 segment with a rebuilt sidecar;
+        // input sidecars are cleaned up and the compacted segment reloads HNSW.
+        let before_paths = crate::index::segment_paths(&vec_dir(dir), model);
+        assert!(compact_vectors_opts(dir, model, true).unwrap());
+        let after_paths = crate::index::segment_paths(&vec_dir(dir), model);
+        assert_eq!(after_paths.len(), 1);
+        for old in &before_paths {
+            if *old != after_paths[0] {
+                assert!(!old.exists(), "merged input removed");
+                assert!(!crate::index::segment_hnsw_path(old).exists(), "input sidecar removed");
+            }
+        }
+        let merged_side = crate::index::segment_hnsw_path(&after_paths[0]);
+        assert!(merged_side.exists(), "compacted segment got an HNSW sidecar");
+        let set = VecSet::open(&vec_dir(dir), model).unwrap().unwrap();
+        assert_eq!(set.segments().len(), 1);
+        assert!(set.segments()[0].quant_hnsw.is_some());
+        assert_eq!(set.segments()[0].ann_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let q = e.embed(&["gamma_42".to_string()]).unwrap().remove(0);
+        let hits = set.search(&q, 10);
+        assert_eq!(hits.len(), 10);
+        assert!(set.segments()[0].ann_queries.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    fn multi_fn_source(n_fns: usize, tag: &str) -> Vec<u8> {
+        let mut s = String::new();
+        for i in 0..n_fns {
+            s.push_str(&format!(
+                "pub fn {tag}_fn_{i}(a: i32, b: i32) -> i32 {{\n    let x = a.wrapping_mul({i} + 1) + b;\n    let y = x ^ (a >> 2) + {i};\n    y.wrapping_add(x)\n}}\n\n"
+            ));
+        }
+        s.into_bytes()
+    }
+
+    fn build_shardset_with_graphs(
+        dir: &Path,
+        repos: &[&str],
+        docs: &[(u32, String, Vec<u8>, Option<indexio_types::FileGraph>)],
+    ) -> ShardSet {
+        let shards_dir = dir.join("shards");
+        std::fs::create_dir_all(&shards_dir).unwrap();
+        let mut w = ShardWriter::new(&shards_dir).unwrap();
+        for (repo_id, path, content, graph) in docs {
+            let meta = DocMeta {
+                blob: BlobId::from_content(content),
+                repo_id: *repo_id,
+                path: path.clone(),
+                lang: Lang::from_path(path),
+                raw_len: content.len() as u32,
+            };
+            let art = ExtractedArtifact {
+                lang: meta.lang,
+                raw_len: content.len() as u32,
+                graph: graph.clone().unwrap_or_default(),
+                ..Default::default()
+            };
+            if graph.is_some() {
+                w.add_doc_with_graph(&meta, content, &art, true).unwrap();
+            } else {
+                w.add_doc(&meta, content, &art).unwrap();
+            }
+        }
+        let repo_names: Vec<String> = repos.iter().map(|s| s.to_string()).collect();
+        w.finish(&repo_names).unwrap();
+        ShardSet::open_dir(&shards_dir).unwrap()
+    }
+
+    fn rust_graph(content: &[u8]) -> indexio_types::FileGraph {
+        indexio_symbols::extract_with_graph(Lang::Rust, content).2
+    }
+
+    #[test]
+    fn repo_docs_and_repos_match_legacy_views_in_exact_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        // repo_id order (zeta first) differs from alphabetical repo name order,
+        // and doc insertion order differs from path order.
+        let paths = ["src/z.rs", "src/a.rs", "src/m.rs", "docs/d.md", "src/b.rs", "src/c.rs"];
+        let mut docs = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            docs.push((0u32, format!("rA/{p}"), format!("pub fn f_{i}() {{}}\n").into_bytes(), None));
+        }
+        for (i, p) in paths.iter().take(4).enumerate() {
+            docs.push((1u32, format!("rB/{p}"), format!("pub fn g_{i}() {{}}\n").into_bytes(), None));
+        }
+        let shards = build_shardset_with_graphs(tmp.path(), &["zeta", "alpha"], &docs);
+
+        let repo_names = ["zeta", "alpha", "absent"];
+        let scope_paths: Vec<Option<HashSet<String>>> = vec![
+            None,
+            Some(["rA/src/z.rs".to_string(), "rA/src/c.rs".to_string(), "rA/no_such.rs".to_string()].into_iter().collect()),
+            Some(HashSet::new()),
+        ];
+        for repo in repo_names {
+            for scope in &scope_paths {
+                let legacy: Vec<Doc> = shards
+                    .visible_docs()
+                    .into_iter()
+                    .filter(|(si, _, dm)| {
+                        scope.as_ref().is_none_or(|p| p.contains(&dm.path)) && doc_repo(&shards, *si, dm.repo_id) == repo
+                    })
+                    .collect();
+                let got = repo_docs(&shards, repo, scope.as_ref());
+                let key = |v: &[Doc]| v.iter().map(|(si, d, dm)| (*si, *d, dm.path.clone(), dm.repo_id)).collect::<Vec<_>>();
+                assert_eq!(key(&got), key(&legacy), "doc sequence for {repo} scope {scope:?}");
+                assert_eq!(key(&got), key(&shards.visible_for_repo(repo, scope.as_ref())));
+            }
+        }
+        let legacy_repos: BTreeSet<String> = shards
+            .visible_docs()
+            .into_iter()
+            .map(|(si, _, dm)| doc_repo(&shards, si, dm.repo_id))
+            .collect();
+        assert_eq!(repos_of(&shards), legacy_repos);
+        assert_eq!(shards.visible_repos(), legacy_repos.into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn graph_chunks_opt_in_no_parse_bounds_alignment_and_default_unchanged() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        fn rows_for_paths(shards: &ShardSet, repo: &str, paths: &[String]) -> Vec<Doc> {
+            let all = shards.visible_for_repo(repo, None);
+            paths.iter()
+                .map(|p| {
+                    let (si, d, dm) = all.iter().find(|(_, _, dm)| &dm.path == p).unwrap();
+                    (*si, *d, dm.clone())
+                })
+                .collect()
+        }
+
+        {
+            let _unset = EnvVarGuard::remove(GRAPH_CHUNKS_ENV);
+            assert!(!graph_chunks_enabled(), "default off");
+        }
+        {
+            let _zero = EnvVarGuard::set(GRAPH_CHUNKS_ENV, "0");
+            assert!(!graph_chunks_enabled(), "only value 1 opts in");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let max_chars = 350usize;
+        let mut docs: Vec<(u32, String, Vec<u8>, Option<indexio_types::FileGraph>)> = (0..10)
+            .map(|i| {
+                let body = multi_fn_source(40, &format!("mod{i}"));
+                let g = rust_graph(&body);
+                (0u32, format!("src/graph_{i}.rs"), body, Some(g))
+            })
+            .collect();
+        docs.push((0u32, "src/legacy.rs".to_string(), multi_fn_source(30, "legacy"), None));
+
+        let syn_body = multi_fn_source(40, "syn");
+        let real_g = rust_graph(&syn_body);
+        let s0 = real_g.nodes.iter().find(|n| n.parent.is_none() && n.name.contains("syn_fn_8")).unwrap();
+        let e5 = real_g.nodes.iter().find(|n| n.parent.is_none() && n.name.contains("syn_fn_12")).unwrap();
+        let mut custom_node = s0.clone();
+        custom_node.name = "graph_span_sentinel_zzz".to_string();
+        custom_node.qualified_name = custom_node.name.clone();
+        custom_node.parent = None;
+        custom_node.start_byte = s0.start_byte;
+        custom_node.end_byte = e5.end_byte;
+        docs.push((
+            0u32,
+            "src/synthetic.rs".to_string(),
+            syn_body,
+            Some(indexio_types::FileGraph { nodes: vec![custom_node], refs: Vec::new(), imports: Vec::new() }),
+        ));
+
+        let shards = build_shardset_with_graphs(tmp.path(), &["r"], &docs);
+        let all_paths: Vec<String> = docs.iter().map(|d| d.1.clone()).collect();
+        let all_docs = rows_for_paths(&shards, "r", &all_paths);
+        assert_eq!(all_docs.len(), docs.len());
+
+        // Default chunking is byte-for-byte and hash-for-hash the legacy chunks.
+        let default_works = chunk_docs_with(&shards, &all_docs, max_chars, false).unwrap();
+        let default_via_env = chunk_docs(&shards, &all_docs, max_chars).unwrap();
+        for (di, ws) in default_works.iter().enumerate() {
+            let expected = indexio_symbols::chunking::chunks(Lang::Rust, &docs[di].1, &docs[di].2, max_chars);
+            let expected_rows: Vec<(u32, u32, [u8; 16])> =
+                expected.iter().map(|c| (c.start_line, c.end_line, chunk_hash(c.text.as_bytes()))).collect();
+            let got_rows: Vec<(u32, u32, [u8; 16])> = ws.iter().map(|w| (w.start_line, w.end_line, w.hash)).collect();
+            assert_eq!(got_rows, expected_rows, "default hashes/lines identical for {}", docs[di].1);
+            for (w, c) in ws.iter().zip(expected.iter()) {
+                assert_eq!(w.text, c.text);
+            }
+        }
+        for (a, b) in default_works.iter().zip(default_via_env.iter()) {
+            assert!(a.iter().map(|w| &w.text).eq(b.iter().map(|w| &w.text)));
+        }
+
+        // Graph-backed docs only: opt-in uses zero legacy chunker calls.
+        let graph_paths: Vec<String> = (0..10).map(|i| docs[i].1.clone()).collect();
+        let graph_doc_refs = rows_for_paths(&shards, "r", &graph_paths);
+        let before = LEGACY_CHUNKER_CALLS.load(Relaxed);
+        let graph_works = chunk_docs_with(&shards, &graph_doc_refs, max_chars, true).unwrap();
+        assert_eq!(LEGACY_CHUNKER_CALLS.load(Relaxed) - before, 0, "graph-backed opt-in made no legacy chunker calls");
+
+        for (k, ws) in graph_works.iter().enumerate() {
+            let idx = k;
+            let path = &docs[idx].1;
+            let content = &docs[idx].2;
+            let g = docs[idx].3.as_ref().unwrap();
+            let expected = indexio_symbols::chunks_with_graph(Lang::Rust, path, content, max_chars, g);
+            assert_eq!(ws.len(), expected.len(), "same chunk count as chunks_with_graph");
+            let lines_upper = content.iter().filter(|&&b| b == b'\n').count() + 1;
+            for (w, c) in ws.iter().zip(expected.iter()) {
+                assert_eq!((w.start_line, w.end_line, w.hash), (c.start_line, c.end_line, chunk_hash(c.text.as_bytes())));
+                assert_eq!(w.text, c.text);
+                assert!(w.start_line >= 1 && w.start_line <= w.end_line && w.end_line <= lines_upper as u32, "line bounds valid");
+            }
+        }
+
+        let syn_row = rows_for_paths(&shards, "r", &["src/synthetic.rs".to_string()]);
+        let before = LEGACY_CHUNKER_CALLS.load(Relaxed);
+        let syn_works = chunk_docs_with(&shards, &syn_row, max_chars, true).unwrap();
+        assert_eq!(LEGACY_CHUNKER_CALLS.load(Relaxed) - before, 0);
+        assert!(
+            syn_works.iter().flatten().any(|w| w.text.contains("graph_span_sentinel_zzz")),
+            "sentinel span header emitted from stored graph"
+        );
+
+        // Legacy non-graph doc inside opt-in falls back to exact legacy chunks.
+        let legacy_doc_row = rows_for_paths(&shards, "r", &["src/legacy.rs".to_string()]);
+        let before = LEGACY_CHUNKER_CALLS.load(Relaxed);
+        let legacy_got = chunk_docs_with(&shards, &legacy_doc_row, max_chars, true).unwrap();
+        assert_eq!(LEGACY_CHUNKER_CALLS.load(Relaxed) - before, 1, "non-graph doc takes legacy fallback once");
+        assert!(legacy_got[0].iter().map(|w| &w.text).eq(default_works[10].iter().map(|w| &w.text)));
+
+        // Full production rebuild with env opt-in: BM25 and vector rows align 1:1.
+        let data_dir = tmp.path().join("data_opt_in");
+        let clean_shards = build_shardset_with_graphs(&tmp.path().join("clean_shards_src"), &["r"], &docs[..10]);
+        let _env = EnvVarGuard::set(GRAPH_CHUNKS_ENV, "1");
+        let e = HashEmbedder::new(256);
+        rebuild_all(&clean_shards, &data_dir, &["r".to_string()], &e, max_chars).unwrap();
+        let v = VecSet::open(&vec_dir(&data_dir), e.model_id()).unwrap().unwrap();
+        let bm = Bm25Set::open(&bm25_dir(&data_dir), e.model_id()).unwrap().unwrap();
+        assert_eq!(v.raw_len(), bm.raw_len(), "BM25 and vector raw rows aligned");
+        assert_eq!(v.len(), bm.len(), "BM25 and vector live rows aligned");
+
+        let mut expected_rows: Vec<(String, u32, u32, [u8; 16])> = Vec::new();
+        for d in &docs[..10] {
+            for c in indexio_symbols::chunks_with_graph(Lang::Rust, &d.1, &d.2, max_chars, d.3.as_ref().unwrap()) {
+                expected_rows.push((d.1.clone(), c.start_line, c.end_line, chunk_hash(c.text.as_bytes())));
+            }
+        }
+        expected_rows.sort();
+        let mut actual_rows: Vec<(String, u32, u32, [u8; 16])> = (0..v.raw_len() as u32)
+            .map(|g| { let m = v.row_meta(g); let (si, r) = v.locate(g); (m.path.to_string(), m.start_line, m.end_line, v.segments()[si].row_hash(r)) })
+            .collect();
+        actual_rows.sort();
+        assert_eq!(actual_rows, expected_rows, "vector rows match graph chunks 1:1");
+        drop((v, bm));
+
+        // Default-off rebuild on the same graph-backed shardset produces legacy rows.
+        drop(_env);
+        let _unset2 = EnvVarGuard::remove(GRAPH_CHUNKS_ENV);
+        let data_default = tmp.path().join("data_default");
+        rebuild_all(&clean_shards, &data_default, &["r".to_string()], &e, max_chars).unwrap();
+        let v_def = VecSet::open(&vec_dir(&data_default), e.model_id()).unwrap().unwrap();
+        let bm_def = Bm25Set::open(&bm25_dir(&data_default), e.model_id()).unwrap().unwrap();
+        assert_eq!(v_def.raw_len(), bm_def.raw_len());
+
+        // Token-level alignment: BM25 row resolves through vector row to token's lines.
+        let data_dir2 = tmp.path().join("data_token");
+        let token_docs: Vec<(u32, String, Vec<u8>, Option<indexio_types::FileGraph>)> = (0..6)
+            .map(|i| {
+                let token = if i == 3 { "zulucathedralword" } else { "otherfillerword" };
+                let mut body = format!("pub fn {token}(x: i32) -> i32 {{ x + 1 }}\n");
+                body.push_str(&String::from_utf8(multi_fn_source(40, &format!("tok{i}"))).unwrap());
+                let b = body.into_bytes();
+                (0u32, format!("src/tok_{i}.rs"), b.clone(), Some(rust_graph(&b)))
+            })
+            .collect();
+        let token_shards = build_shardset_with_graphs(&tmp.path().join("tok_src"), &["r"], &token_docs);
+        let _env2 = EnvVarGuard::set(GRAPH_CHUNKS_ENV, "1");
+        rebuild_all(&token_shards, &data_dir2, &["r".to_string()], &e, max_chars).unwrap();
+        let v2 = VecSet::open(&vec_dir(&data_dir2), e.model_id()).unwrap().unwrap();
+        let bm2 = Bm25Set::open(&bm25_dir(&data_dir2), e.model_id()).unwrap().unwrap();
+        assert_eq!(v2.raw_len(), bm2.raw_len());
+        let hits = bm2.search("zulucathedralword", 10);
+        assert_eq!(hits.len(), 1, "exactly one row holds the df-1 token");
+        let m = v2.row_meta(hits[0].0);
+        assert_eq!(m.path, "src/tok_3.rs");
+        let text3 = String::from_utf8(token_docs[3].2.clone()).unwrap();
+        let lines: Vec<&str> = text3.lines().collect();
+        let lo = (m.start_line as usize - 1).min(lines.len());
+        let hi = (m.end_line as usize).min(lines.len());
+        assert!(lines[lo..hi].join("\n").contains("zulucathedralword"), "BM25 row maps to vector row covering token line");
+    }
+
+    #[test]
+    fn graph_chunks_opt_in_reference_and_streaming_planes_match() {
+        let _env = EnvVarGuard::set(GRAPH_CHUNKS_ENV, "1");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for repo_id in 0..2u32 {
+            for i in 0..12 {
+                let body = multi_fn_source(30, &format!("r{repo_id}_f{i}"));
+                let g = rust_graph(&body);
+                docs.push((repo_id, format!("src/f{i}_{repo_id}.rs"), body, Some(g)));
+            }
+        }
+        let shards = build_shardset_with_graphs(tmp.path(), &["r0", "r1"], &docs);
+        let old_dir = tmp.path().join("old");
+        let new_dir = tmp.path().join("new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let e_old = HashEmbedder::new(256);
+        let e_new = HashEmbedder::new(256);
+        let repos = vec!["r0".to_string(), "r1".to_string()];
+        let max_chars = 500usize;
+        reference::rebuild_all(&shards, &old_dir, &repos, &e_old, max_chars).unwrap();
+        rebuild_all(&shards, &new_dir, &repos, &e_new, max_chars).unwrap();
+
+        let read_segs = |dir: &Path| -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let vp: Vec<Vec<u8>> = crate::index::segment_paths(&vec_dir(dir), e_new.model_id())
+                .iter().map(|p| std::fs::read(p).unwrap()).collect();
+            let bp: Vec<Vec<u8>> = crate::bm25::segment_paths(&bm25_dir(dir), e_new.model_id())
+                .iter().map(|p| std::fs::read(p).unwrap()).collect();
+            (vp, bp)
+        };
+        let (ov, ob) = read_segs(&old_dir);
+        let (nv, nb) = read_segs(&new_dir);
+        assert_eq!(ov.len(), nv.len());
+        assert_eq!(ob.len(), nb.len());
+        for i in 0..ov.len() {
+            assert!(ov[i] == nv[i], "opt-in vector segment {i} identical between reference and streaming");
+            assert!(ob[i] == nb[i], "opt-in bm25 segment {i} identical between reference and streaming");
+        }
+    }
+
+    /// Bounded A/B measurement for INDEXIO_GRAPH_CHUNKS opt-in and visible_for_repo
+    /// planning. Run with: cargo test -p indexio-embed --lib graph_chunking_and_repo_planning_ab -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn graph_chunking_and_repo_planning_ab() {
+        use std::time::Instant;
+
+        let _off = EnvVarGuard::remove(GRAPH_CHUNKS_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("ab_src");
+        std::fs::create_dir_all(&shards_dir).unwrap();
+        let mut w = ShardWriter::new(&shards_dir).unwrap();
+        let mut n_files = 0usize;
+        for repo_id in 0..8u32 {
+            for f in 0..100usize {
+                let path = format!("src/r{repo_id}_f{f:03}.rs");
+                let body = multi_fn_source(32, &format!("r{repo_id}_{f}"));
+                let meta = DocMeta {
+                    blob: BlobId::from_content(&body),
+                    repo_id,
+                    path: path.clone(),
+                    lang: Lang::Rust,
+                    raw_len: body.len() as u32,
+                };
+                let art = ExtractedArtifact {
+                    lang: Lang::Rust,
+                    raw_len: body.len() as u32,
+                    graph: rust_graph(&body),
+                    ..Default::default()
+                };
+                w.add_doc_with_graph(&meta, &body, &art, true).unwrap();
+                n_files += 1;
+            }
+        }
+        let repos: Vec<String> = (0..8).map(|r| format!("repo_{r}")).collect();
+        w.finish(&repos).unwrap();
+
+        // Planning A/B: cold first pass on fresh sets, then warm repeats.
+        let s_cold_new = ShardSet::open_dir(&shards_dir).unwrap();
+        let t = Instant::now();
+        let new_cold: Vec<Vec<Doc>> = repos.iter().map(|r| repo_docs(&s_cold_new, r, None)).collect();
+        let new_cold_ms = t.elapsed().as_secs_f64() * 1e3;
+
+        let s_cold_old = ShardSet::open_dir(&shards_dir).unwrap();
+        let t = Instant::now();
+        let old_cold: Vec<Vec<Doc>> = repos
+            .iter()
+            .map(|r| {
+                s_cold_old.visible_docs().into_iter().filter(|(si, _, dm)| doc_repo(&s_cold_old, *si, dm.repo_id) == *r).collect()
+            })
+            .collect();
+        let old_cold_ms = t.elapsed().as_secs_f64() * 1e3;
+        let plan_keys = |vv: &[Vec<Doc>]| vv.iter().map(|v| v.iter().map(|(si, d, dm)| (*si, *d, dm.path.clone())).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(plan_keys(&old_cold), plan_keys(&new_cold), "planning returns identical doc sequences");
+
+        let rounds = 200usize;
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for r in &repos {
+                let docs: Vec<Doc> = s_cold_old.visible_docs().into_iter().filter(|(si, _, dm)| doc_repo(&s_cold_old, *si, dm.repo_id) == *r).collect();
+                std::hint::black_box(docs);
+            }
+        }
+        let legacy_plan_us_per_repo = t.elapsed().as_secs_f64() * 1e6 / (rounds * repos.len()) as f64;
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for r in &repos {
+                std::hint::black_box(repo_docs(&s_cold_new, r, None));
+            }
+        }
+        let new_plan_us_per_repo = t.elapsed().as_secs_f64() * 1e6 / (rounds * repos.len()) as f64;
+
+        let all_docs: Vec<Doc> = (0..repos.len()).flat_map(|i| new_cold[i].clone()).collect();
+        assert_eq!(all_docs.len(), n_files);
+        let max_chars = 400usize;
+        // Warm up both paths once.
+        let _ = chunk_docs_with(&s_cold_new, &all_docs[..80], max_chars, false).unwrap();
+        let _ = chunk_docs_with(&s_cold_new, &all_docs[..80], max_chars, true).unwrap();
+
+        let mut legacy_ms = Vec::new();
+        let mut graph_ms = Vec::new();
+        let mut legacy_chunks = 0usize;
+        let mut graph_chunks = 0usize;
+        let mut legacy_bytes = 0u64;
+        let mut graph_bytes = 0u64;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let out = chunk_docs_with(&s_cold_new, &all_docs, max_chars, false).unwrap();
+            legacy_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            legacy_chunks = out.iter().map(Vec::len).sum();
+            legacy_bytes = out.iter().flatten().map(|w| w.text.len() as u64).sum();
+
+            let before = LEGACY_CHUNKER_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let t = Instant::now();
+            let out = chunk_docs_with(&s_cold_new, &all_docs, max_chars, true).unwrap();
+            graph_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            let parse_calls = LEGACY_CHUNKER_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+            assert_eq!(parse_calls, 0, "A/B opt-in pass used no legacy parser fallback");
+            graph_chunks = out.iter().map(Vec::len).sum();
+            graph_bytes = out.iter().flatten().map(|w| w.text.len() as u64).sum();
+        }
+        eprintln!(
+            "AB_PLAN files={n_files} repos={} legacy_plan_us_per_repo={legacy_plan_us_per_repo:.1} new_plan_us_per_repo={new_plan_us_per_repo:.1} old_cold_all_repos_ms={old_cold_ms:.2} new_cold_all_repos_ms={new_cold_ms:.2}",
+            repos.len()
+        );
+        eprintln!(
+            "AB_CHUNK max_chars={max_chars} legacy_ms={legacy_ms:?} graph_ms={graph_ms:?} legacy_chunks={legacy_chunks} graph_chunks={graph_chunks} legacy_avg_chunk_bytes={:.1} graph_avg_chunk_bytes={:.1} graph_fallback_calls=0",
+            legacy_bytes as f64 / legacy_chunks.max(1) as f64,
+            graph_bytes as f64 / graph_chunks.max(1) as f64,
+        );
+    }
+
+    #[test]
+    fn warm_embed_all_with_computes_zero_vectors_for_rindex_and_keeps_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let a1 = b"pub fn alpha_one(x: i32) -> i32 { x + 1 }\n".to_vec();
+        let b1 = b"pub fn beta_two(y: i32) -> i32 { y * 2 }\n".to_vec();
+        let shards1 = build_shardset(dir, &["r1"], &[(0, "src/a.rs", &a1), (0, "src/b.rs", &b1)]);
+        let e = crate::rindex::RandomIndexingEmbedder::open(dir).unwrap();
+        let model = e.model_id().to_string();
+
+        // Unrelated model's CAS namespace must stay untouched.
+        let other_cas = crate::store::EmbedCas::open(dir, "other-model");
+        other_cas.put(&chunk_hash(b"other model chunk"), &[0.5, -0.25]);
+        let other_stats_before = crate::store::EmbedCas::open(dir, "other-model").stats();
+
+        // Cold first embed: full rebuild writes vectors and the built stamp.
+        let cold = embed_all_with(&shards1, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(cold.len(), 1);
+        assert!(cold[0].embedded > 0 && cold[0].cas_misses > 0, "cold embedded: {cold:?}");
+        assert_eq!(cold[0].carried, 0);
+        assert!(plane_exists(dir, &model));
+        assert_eq!(
+            std::fs::read_to_string(built_stamp_path(&vec_dir(dir), &model)).unwrap().trim().parse::<u64>().unwrap(),
+            e.texts_seen().unwrap(),
+            "cold build stamps model texts_seen"
+        );
+        let seen_file = dir.join("embcas").join(&model).join("seen.idx");
+        assert!(seen_file.is_file(), "seen-only CAS namespace in use");
+
+        let v_before = VecSet::open(&vec_dir(dir), &model).unwrap().unwrap();
+        assert_eq!(v_before.len() as u64, cold[0].embedded);
+        let q = e.embed(&["alpha_one".to_string()]).unwrap().remove(0);
+        let hits_before = v_before.search(&q, 5);
+        assert!(!hits_before.is_empty());
+        assert!(v_before.row_meta(hits_before[0].0).path.contains("a.rs"));
+        drop(v_before);
+
+        let seg_paths_before = crate::index::segment_paths(&vec_dir(dir), &model);
+        let seg_bytes_before: Vec<Vec<u8>> = seg_paths_before.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let seen_before = std::fs::read(&seen_file).unwrap();
+        let texts_seen_before = e.texts_seen().unwrap();
+
+        // Immediate warm passes on unchanged repo: zero embedding, no segment
+        // rewrite or append, model not re-observed, rows and search unchanged.
+        for run in 1..=2 {
+            let warm = embed_all_with(&shards1, dir, &e, MAX_CHARS).unwrap();
+            assert_eq!(warm.len(), 1);
+            assert_eq!(warm[0].embedded, 0, "warm run {run} embedded: {warm:?}");
+            assert_eq!(warm[0].cas_misses, 0, "warm run {run} cas_misses: {warm:?}");
+            assert_eq!(warm[0].carried, warm[0].chunks);
+            assert_eq!(warm[0].chunks, cold[0].chunks);
+            assert_eq!(e.texts_seen().unwrap(), texts_seen_before, "unchanged chunks not observed again");
+            assert_eq!(std::fs::read(&seen_file).unwrap(), seen_before, "seen.idx unchanged");
+            let seg_paths_now = crate::index::segment_paths(&vec_dir(dir), &model);
+            assert_eq!(seg_paths_now, seg_paths_before, "no segment replaced or appended");
+            let seg_bytes_now: Vec<Vec<u8>> = seg_paths_now.iter().map(|p| std::fs::read(p).unwrap()).collect();
+            assert_eq!(seg_bytes_now, seg_bytes_before, "segment bytes untouched");
+        }
+        let v_after = VecSet::open(&vec_dir(dir), &model).unwrap().unwrap();
+        assert_eq!(v_after.search(&q, 5), hits_before, "warm carry keeps search rows identical");
+
+        // Partial edit of one file: unchanged b.rs is carried, only changed a.rs embedded.
+        let a2 = b"pub fn alpha_one_edited(x: i32) -> i32 { x + 99 }\n".to_vec();
+        let docs_edit = vec![
+            (0u32, "src/a.rs".to_string(), a2.clone()),
+            (0u32, "src/b.rs".to_string(), b1.clone()),
+        ];
+        let shards2 = reshard_with_docs(dir, shards1, &docs_edit);
+        let partial = embed_all_with(&shards2, dir, &e, MAX_CHARS).unwrap();
+        assert!(partial[0].embedded > 0 && partial[0].embedded < partial[0].chunks, "partial edit embeds only changed file: {partial:?}");
+        assert!(partial[0].carried > 0);
+        let v_part = VecSet::open(&vec_dir(dir), &model).unwrap().unwrap();
+        let q_new = e.embed(&["alpha_one_edited".to_string()]).unwrap().remove(0);
+        assert!(v_part.search(&q_new, 5).iter().any(|(g, _)| v_part.row_meta(*g).path == "src/a.rs"));
+
+        // Explicit embed_all (admin / drift path) still performs a full rebuild.
+        drop(v_part);
+        let texts_before_full = e.texts_seen().unwrap();
+        let full = embed_all(&shards2, dir, &e).unwrap();
+        assert_eq!(full[0].embedded, full[0].chunks, "explicit embed_all full rebuild re-embeds all rows");
+        assert_eq!(e.texts_seen().unwrap(), texts_before_full, "already-observed chunks not re-observed on rebuild");
+
+        // Model-drift due (`reembed_due`): embed_all_with also takes full rebuild.
+        let stamp_path = built_stamp_path(&vec_dir(dir), &model);
+        std::fs::write(&stamp_path, b"1").unwrap();
+        let old = std::time::SystemTime::now() - REEMBED_MIN_AGE - Duration::from_secs(60);
+        let sf = std::fs::OpenOptions::new().write(true).open(&stamp_path).unwrap();
+        sf.set_modified(old).unwrap();
+        drop(sf);
+        assert!(reembed_due(dir, &model, e.texts_seen()));
+        let drift = embed_all_with(&shards2, dir, &e, MAX_CHARS).unwrap();
+        assert!(drift[0].embedded > 0, "drift-due all-embed rebuilds plane");
+
+        assert_eq!(
+            crate::store::EmbedCas::open(dir, "other-model").stats(),
+            other_stats_before,
+            "other model CAS namespace untouched"
+        );
+    }
+
+    #[test]
+    fn warm_embed_all_with_pack_cas_computes_zero_and_keeps_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let body = b"pub fn cached_fn(x: i32) -> i32 { x + 7 }\n";
+        let shards = build_shardset(dir, &["r1"], &[(0, "src/a.rs", body)]);
+        struct PackModeEmbedder(HashEmbedder);
+        impl Embedder for PackModeEmbedder {
+            fn model_id(&self) -> &str { "pack-test-model" }
+            fn dim(&self) -> usize { self.0.dim() }
+            fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> { self.0.embed(texts) }
+        }
+        let e = PackModeEmbedder(HashEmbedder::new(128)); // default recompute_is_cheap = false -> pack CAS
+        let model = e.model_id();
+
+        let cold = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(cold[0].embedded, cold[0].chunks);
+        assert!(cold[0].cas_hits == 0 && cold[0].cas_misses > 0);
+        let pack = dir.join("embcas").join(model).join("pack.bin");
+        assert!(pack.is_file(), "pack CAS written for pack-mode model");
+        let pack_len = std::fs::metadata(&pack).unwrap().len();
+
+        let warm = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(warm[0].embedded, 0, "pack-mode warm embed computes 0 vectors: {warm:?}");
+        assert_eq!(warm[0].carried, warm[0].chunks);
+        assert_eq!(std::fs::metadata(&pack).unwrap().len(), pack_len, "pack not grown on warm carry");
+        let v = VecSet::open(&vec_dir(dir), model).unwrap().unwrap();
+        assert_eq!(v.len() as u64, cold[0].chunks);
+    }
+
+    #[test]
+    fn incremental_plane_missing_built_stamp_migrates_once_then_carries_and_tracks_drift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let a1 = b"pub fn migrate_alpha(x: i32) -> i32 { x + 10 }\n".to_vec();
+        let b1 = b"pub fn migrate_beta(y: i32) -> i32 { y - 3 }\n".to_vec();
+        let shards = build_shardset(dir, &["r1"], &[(0, "src/a.rs", &a1), (0, "src/b.rs", &b1)]);
+        let e = crate::rindex::RandomIndexingEmbedder::open(dir).unwrap();
+        let model = e.model_id().to_string();
+
+        // Plane built purely incrementally: no `.built` baseline stamp.
+        let inc = embed_repos_with(&shards, dir, &["r1".to_string()], &e, MAX_CHARS).unwrap();
+        assert!(inc[0].embedded > 0);
+        assert!(plane_exists(dir, &model));
+        let stamp_path = built_stamp_path(&vec_dir(dir), &model);
+        assert!(!stamp_path.exists(), "incremental plane started with no built stamp");
+        let texts_seen_before_mig = e.texts_seen().unwrap();
+        assert!(texts_seen_before_mig > 0);
+
+        let segs_before: Vec<_> = crate::index::segment_paths(&vec_dir(dir), &model);
+        // Migration run: full rebuild (recomputes vectors from current model),
+        // replaces segments, writes baseline stamp equal to texts_seen.
+        let mig = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(mig[0].embedded, mig[0].chunks, "migration must rebuild vectors, not stamp old ones: {mig:?}");
+        assert_eq!(mig[0].carried, 0);
+        assert_eq!(e.texts_seen().unwrap(), texts_seen_before_mig, "already-observed chunks not re-observed during migration");
+        assert!(stamp_path.is_file(), "migration wrote baseline stamp");
+        assert_eq!(
+            std::fs::read_to_string(&stamp_path).unwrap().trim().parse::<u64>().unwrap(),
+            texts_seen_before_mig
+        );
+        let segs_after_mig = crate::index::segment_paths(&vec_dir(dir), &model);
+        assert_eq!(segs_after_mig.len(), 1);
+        assert_ne!(segs_after_mig, segs_before, "old incremental segment replaced by rebuilt segment");
+        let v = VecSet::open(&vec_dir(dir), &model).unwrap().unwrap();
+        assert_eq!(v.len() as u64, mig[0].chunks);
+
+        // Subsequent unchanged warm runs carry (0 embedded) and never rewrite stamp or segments.
+        let stamp_bytes = std::fs::read(&stamp_path).unwrap();
+        let stamp_mtime = std::fs::metadata(&stamp_path).unwrap().modified().unwrap();
+        let seg_bytes: Vec<Vec<u8>> = segs_after_mig.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        for run in 1..=2 {
+            let warm = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+            assert_eq!(warm[0].embedded, 0, "post-migration warm run {run} embedded 0: {warm:?}");
+            assert_eq!(warm[0].carried, warm[0].chunks);
+            assert_eq!(warm[0].cas_misses, 0);
+            assert_eq!(std::fs::read(&stamp_path).unwrap(), stamp_bytes, "stamp unchanged on warm carry");
+            assert_eq!(std::fs::metadata(&stamp_path).unwrap().modified().unwrap(), stamp_mtime, "stamp mtime untouched");
+            assert_eq!(crate::index::segment_paths(&vec_dir(dir), &model), segs_after_mig);
+            let now_bytes: Vec<Vec<u8>> = segs_after_mig.iter().map(|p| std::fs::read(p).unwrap()).collect();
+            assert_eq!(now_bytes, seg_bytes, "segment bytes unchanged on warm carry");
+        }
+
+        // Future drift beyond threshold: next embed_all_with rebuilds and writes a fresh baseline stamp.
+        std::fs::write(&stamp_path, b"1").unwrap();
+        let old = std::time::SystemTime::now() - REEMBED_MIN_AGE - Duration::from_secs(60);
+        let f = std::fs::OpenOptions::new().write(true).open(&stamp_path).unwrap();
+        f.set_modified(old).unwrap();
+        drop(f);
+        assert!(reembed_due(dir, &model, e.texts_seen()));
+        let drift = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(drift[0].embedded, drift[0].chunks, "drift due triggers full rebuild");
+        assert_eq!(
+            std::fs::read_to_string(&stamp_path).unwrap().trim().parse::<u64>().unwrap(),
+            e.texts_seen().unwrap()
+        );
+        assert!(!reembed_due(dir, &model, e.texts_seen()), "fresh baseline clears drift-due");
+
+        let after_drift_warm = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+        assert_eq!(after_drift_warm[0].embedded, 0, "warm carry resumes after drift rebuild");
+        drop(v);
+    }
+
+    #[test]
+    fn stateless_incremental_plane_missing_stamp_keeps_warm_carry_without_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let body = b"pub fn stateless_fn(z: i32) -> i32 { z ^ 7 }\n";
+        let shards = build_shardset(dir, &["r1"], &[(0, "src/a.rs", body)]);
+        let e = HashEmbedder::new(128);
+        let model = e.model_id();
+        assert!(e.texts_seen().is_none());
+
+        embed_repos_with(&shards, dir, &["r1".to_string()], &e, MAX_CHARS).unwrap();
+        let stamp_path = built_stamp_path(&vec_dir(dir), model);
+        assert!(plane_exists(dir, model) && !stamp_path.exists());
+        let segs_before = crate::index::segment_paths(&vec_dir(dir), model);
+
+        for run in 1..=2 {
+            let warm = embed_all_with(&shards, dir, &e, MAX_CHARS).unwrap();
+            assert_eq!(warm[0].embedded, 0, "stateless warm carry run {run} unchanged: {warm:?}");
+            assert_eq!(warm[0].carried, warm[0].chunks);
+            assert!(!stamp_path.exists(), "stateless embedder gets no synthetic stamp");
+            assert_eq!(crate::index::segment_paths(&vec_dir(dir), model), segs_before);
         }
     }
 }

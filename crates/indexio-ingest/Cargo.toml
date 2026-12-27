@@ -13,6 +13,7 @@ indexio-types = { workspace = true }
 indexio-core = { workspace = true }
 indexio-index = { workspace = true }
 indexio-symbols = { workspace = true }
+indexio-service-graph = { workspace = true }
 gix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

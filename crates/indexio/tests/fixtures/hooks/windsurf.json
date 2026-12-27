@@ -1,0 +1,1 @@
+{"agent_action_name":"pre_run_command","tool_info":{"command_line":"cat src/code.rs","cwd":"$CWD","description":"read lib"}}

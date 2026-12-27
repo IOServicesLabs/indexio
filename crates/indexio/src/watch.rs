@@ -172,6 +172,18 @@ mod tests {
             }
         }
         assert!(seen, "edit was not noticed (root {})", tmp.path().display());
+        // Drain the tail of the source-file event burst before checking that
+        // an uninteresting file is ignored. Otherwise a delayed `a.rs` event
+        // can be mistaken for `photo.png` on a busy test host.
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut quiet = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            quiet = if w.take_dirty() { 0 } else { quiet + 1 };
+            if quiet >= 3 || std::time::Instant::now() >= drain_deadline {
+                break;
+            }
+        }
         std::fs::write(tmp.path().join("photo.png"), b"x").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!w.take_dirty(), "unknown-language file must not dirty");

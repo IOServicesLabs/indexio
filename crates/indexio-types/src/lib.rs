@@ -5,8 +5,17 @@
 use serde::{Deserialize, Serialize};
 
 pub mod codec;
+pub mod graph;
 pub mod threads;
 
+pub use graph::{
+    compute_stable_id, graph_ids, graph_qnames, norm_qname, CompilerDoc, FileGraph, GraphImport, GraphNode,
+    GraphRef, RefKind, IMPORT_FLAG_DEFAULT,
+    IMPORT_FLAG_NAMESPACE, IMPORT_FLAG_REEXPORT, IMPORT_FLAG_SIDE_EFFECT, IMPORT_FLAG_TYPE_ONLY,
+    IMPORT_FLAG_WILDCARD, NODE_FLAG_ASYNC, NODE_FLAG_EXPORTED, NODE_FLAG_GENERIC,
+    NODE_FLAG_IMPL_BLOCK, NODE_FLAG_STATIC, NODE_FLAG_TEST, NODE_FLAG_TRAIT_IMPL,
+    REF_FLAG_CONSTRUCTOR, REF_FLAG_JSX, REF_FLAG_MACRO, REF_FLAG_METHOD, REF_FLAG_SELF,
+};
 
 /// Global content key: first 16 bytes of blake3(content).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -55,7 +64,6 @@ pub enum Lang {
     Text = 7,
 }
 
-
 impl Lang {
     pub fn from_u16(v: u16) -> Lang {
         match v {
@@ -92,7 +100,8 @@ impl Lang {
             "typescript" | "ts" | "javascript" | "js" | "tsx" | "jsx" => Lang::TsJs,
             "java" => Lang::Java,
             "c" | "cpp" | "c++" | "cc" | "cxx" => Lang::Cpp,
-            "text" | "txt" | "md" | "markdown" | "json" | "yaml" | "toml" | "sql" | "shell" | "sh" => Lang::Text,
+            "text" | "txt" | "md" | "markdown" | "json" | "yaml" | "toml" | "sql" | "shell"
+            | "sh" => Lang::Text,
             _ => Lang::Unknown,
         }
     }
@@ -115,7 +124,10 @@ impl Lang {
             || lower.starts_with("id_ecdsa")
             || lower.starts_with("id_ed25519")
         {
-            return !lower.ends_with(".pub") && !lower.ends_with(".example") && !lower.ends_with(".sample") && !lower.ends_with(".template");
+            return !lower.ends_with(".pub")
+                && !lower.ends_with(".example")
+                && !lower.ends_with(".sample")
+                && !lower.ends_with(".template");
         }
         let ext = match lower.rfind('.') {
             Some(i) if i > 0 => &lower[i + 1..],
@@ -123,7 +135,21 @@ impl Lang {
         };
         matches!(
             ext,
-            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "gpg" | "pgp" | "asc" | "der" | "crt" | "cer" | "kdbx" | "ovpn" | "tfstate"
+            "pem"
+                | "key"
+                | "p12"
+                | "pfx"
+                | "jks"
+                | "keystore"
+                | "gpg"
+                | "pgp"
+                | "asc"
+                | "der"
+                | "crt"
+                | "cer"
+                | "kdbx"
+                | "ovpn"
+                | "tfstate"
         )
     }
 
@@ -136,15 +162,38 @@ impl Lang {
         if Lang::is_secret_path(path) {
             return false;
         }
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+        let name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
         let ext = match name.rfind('.') {
             Some(i) if i > 0 => &name[i + 1..],
             _ => "",
         };
         matches!(
             ext,
-            "pdf" | "doc" | "docx" | "docm" | "dot" | "dotx" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "pptm"
-                | "odt" | "ods" | "odp" | "rtf" | "epub" | "pages" | "numbers" | "vsd" | "vsdx"
+            "pdf"
+                | "doc"
+                | "docx"
+                | "docm"
+                | "dot"
+                | "dotx"
+                | "xls"
+                | "xlsx"
+                | "xlsm"
+                | "ppt"
+                | "pptx"
+                | "pptm"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "rtf"
+                | "epub"
+                | "pages"
+                | "numbers"
+                | "vsd"
+                | "vsdx"
         )
     }
 
@@ -307,6 +356,7 @@ pub struct ExtractedArtifact {
     pub calls: Vec<CallRec>,
     pub raw_len: u32,
     pub lang: Lang,
+    pub graph: FileGraph,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

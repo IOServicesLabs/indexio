@@ -1,5 +1,7 @@
-//! HNSW (Hierarchical Navigable Small World) ANN graph over the f32 vectors
-//! already stored in `.civec`.
+//! HNSW (Hierarchical Navigable Small World) ANN graphs over the vectors in
+//! `.civec`: legacy `CIHNSW1` graphs walk f32 rows serially; `CIHNSW2` segment
+//! sidecars (`QuantHnsw`) walk int8 rows directly via row-distance closures
+//! and build with concurrent shared-graph parallel insertion.
 //!
 //! Pure safe Rust, no external dependencies. The graph is a rebuildable
 //! sidecar — deleting `.cihnsw` only costs a rebuild, and `VecIndex` falls
@@ -14,7 +16,8 @@
 //!
 //! Determinism: builds insert nodes in row order 0..n and draw each node's
 //! level from a xorshift64 PRNG seeded from `(n, dim)` — no `rand` dep, so
-//! identical input vectors always yield byte-identical graphs.
+//! identical input vectors always yield byte-identical graphs (the concurrent
+//! sidecar builder varies interleaving, while result tie order stays deterministic).
 //!
 //! Distance: `1 - dot` on L2-normalized vectors (cosine distance; smaller =
 //! better). Neighbor pruning uses the paper's diversity heuristic (algorithm
@@ -25,13 +28,22 @@ use std::collections::BinaryHeap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
 
 use anyhow::{anyhow, ensure, Context};
+use rayon::prelude::*;
 
 use crate::embed::dot;
 
 /// Magic is the 7 visible bytes of "CIHNSW1" NUL-padded to the spec'd 8B.
 const MAGIC: &[u8; 8] = b"CIHNSW1\0";
+/// Per-segment int8 graph container wrapping a single `CIHNSW1` graph.
+const QUANT_MAGIC: &[u8; 8] = b"CIHNSW2\0";
+/// Parallel mini-batch size for int8 graph construction: nodes in a batch
+/// search the same frozen graph snapshot, then apply edges concurrently.
+/// Fixed size keeps builds deterministic regardless of rayon thread count.
+
 /// Sentinel for "no entry point" (empty graph).
 const NO_ENTRY: u32 = u32::MAX;
 /// Hard cap on node levels (u8 on disk; generous headroom over ln-based draws).
@@ -47,9 +59,9 @@ pub struct HnswOptions {
     /// Beam width during graph construction.
     pub ef_construction: usize,
     /// Row count at/above which `VecIndex` builds a graph (used by
-    /// `index::IndexOptions::default`; `INDEXIO_HNSW_THRESHOLD` overrides). The
-    /// build is single-threaded and costs minutes per 100k rows, while the
-    /// flat binary prescan is fast well past that size.
+    /// `index::IndexOptions::default`; `INDEXIO_HNSW_THRESHOLD` overrides).
+    /// Int8 segment sidecars use concurrent shared-graph parallel insertion;
+    /// the legacy f32 full build (`Hnsw::build_flat`) remains serial.
     pub threshold: usize,
 }
 
@@ -183,11 +195,12 @@ fn dist(q: &[f32], v: &[f32]) -> f32 {
 /// recall@10 from 0.955 to 0.940, and `extendCandidates` added build time
 /// for zero recall gain, so both are omitted.
 ///
-/// `cands` must be sorted by (distance to query, id) ascending.
-fn select_neighbors<'a>(
+/// `cands` must be sorted by (distance to query, id) ascending. `pair_dist(a, b)`
+/// is the distance between stored rows `a` and `b`.
+fn select_neighbors<D: Fn(u32, u32) -> f32 + ?Sized>(
     cands: &[(f32, u32)],
     mmax: usize,
-    row: &dyn Fn(u32) -> &'a [f32],
+    pair_dist: &D,
 ) -> Vec<u32> {
     if cands.len() <= mmax {
         return cands.iter().map(|&(_, id)| id).collect();
@@ -197,8 +210,7 @@ fn select_neighbors<'a>(
         if selected.len() >= mmax {
             break;
         }
-        let v = row(id);
-        let diverse = selected.iter().all(|&r| dist(v, row(r)) >= d_q);
+        let diverse = selected.iter().all(|&r| pair_dist(id, r) >= d_q);
         if diverse {
             selected.push(id);
         }
@@ -236,7 +248,12 @@ impl Hnsw {
         if dim == 0 || vectors.iter().any(|v| v.len() != dim) {
             return Self::empty(opts.m, opts.m0);
         }
-        Self::build_inner(vectors.len(), dim, &|i| vectors[i as usize].as_slice(), opts)
+        Self::build_by(
+            vectors.len(),
+            dim,
+            &|a, b| dist(vectors[a as usize].as_slice(), vectors[b as usize].as_slice()),
+            opts,
+        )
     }
 
     /// Flat-layout builder for `VecIndex` (n_rows * dim row-major); avoids
@@ -246,15 +263,28 @@ impl Hnsw {
             return Self::empty(opts.m, opts.m0);
         }
         let n = flat.len() / dim;
-        Self::build_inner(n, dim, &|i| &flat[i as usize * dim..(i as usize + 1) * dim], opts)
+        Self::build_by(
+            n,
+            dim,
+            &|a, b| {
+                let (a, b) = (a as usize * dim, b as usize * dim);
+                dist(&flat[a..a + dim], &flat[b..b + dim])
+            },
+            opts,
+        )
     }
 
-    fn build_inner<'a>(
+    /// Builder over any row-pair distance (node `i` is row `i`), deterministic
+    /// for a deterministic `pair_dist`.
+    pub(crate) fn build_by<D: Fn(u32, u32) -> f32 + ?Sized>(
         n: usize,
         dim: usize,
-        row: &dyn Fn(u32) -> &'a [f32],
+        pair_dist: &D,
         opts: &HnswOptions,
     ) -> Self {
+        if n == 0 || dim == 0 {
+            return Self::empty(opts.m, opts.m0);
+        }
         let m = opts.m.max(1);
         let m0 = opts.m0.max(m);
         let ef_c = opts.ef_construction.max(1);
@@ -277,7 +307,6 @@ impl Hnsw {
                 nbrs: vec![Vec::new(); level as usize + 1],
             });
             let id = i as u32;
-            let qi = row(i as u32);
 
             if g.entry_point == NO_ENTRY {
                 g.entry_point = id;
@@ -289,7 +318,7 @@ impl Hnsw {
             let mut w = g.entry_point;
             let mut lc = max_level;
             while lc > level {
-                let best = g.search_layer(qi, row, w, 1, lc, &mut vis);
+                let best = g.search_layer_by(&|nb| pair_dist(id, nb), w, 1, lc, &mut vis);
                 w = best[0].1; // ef>=1 always yields the entry itself at worst
                 lc -= 1;
             }
@@ -297,9 +326,9 @@ impl Hnsw {
             // ef_construction beam at each level the new node joins.
             let top = max_level.min(level);
             for lc in (0..=top).rev() {
-                let cands = g.search_layer(qi, row, w, ef_c, lc, &mut vis);
+                let cands = g.search_layer_by(&|nb| pair_dist(id, nb), w, ef_c, lc, &mut vis);
                 let mmax = if lc == 0 { m0 } else { m };
-                let sel = select_neighbors(&cands, mmax, row);
+                let sel = select_neighbors(&cands, mmax, pair_dist);
                 g.nodes[i].nbrs[lc as usize] = sel.clone();
                 for &nb in &sel {
                     let nbrs = &mut g.nodes[nb as usize].nbrs[lc as usize];
@@ -307,13 +336,10 @@ impl Hnsw {
                     if nbrs.len() > mmax {
                         // Prune back to M with the same diversity heuristic,
                         // distances measured to the owner node `nb`.
-                        let vnb = row(nb);
-                        let mut d: Vec<(f32, u32)> = nbrs
-                            .iter()
-                            .map(|&x| (dist(vnb, row(x)), x))
-                            .collect();
+                        let mut d: Vec<(f32, u32)> =
+                            nbrs.iter().map(|&x| (pair_dist(nb, x), x)).collect();
                         d.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                        *nbrs = select_neighbors(&d, mmax, row);
+                        *nbrs = select_neighbors(&d, mmax, pair_dist);
                     }
                 }
                 // Entry point for the next lower level: nearest candidate.
@@ -328,12 +354,10 @@ impl Hnsw {
         g
     }
 
-    /// Beam search on one level. Returns up to `ef` candidates sorted by
-    /// (distance, id) ascending; always non-empty (contains `ep` at worst).
-    fn search_layer<'a>(
+    /// Beam search on one level over a distance from the query to each node.
+    fn search_layer_by<F: Fn(u32) -> f32 + ?Sized>(
         &self,
-        q: &[f32],
-        row: &dyn Fn(u32) -> &'a [f32],
+        q_dist: &F,
         ep: u32,
         ef: usize,
         lc: u8,
@@ -342,7 +366,7 @@ impl Hnsw {
         let ef = ef.max(1);
         vis.reset();
         vis.check_and_mark(ep);
-        let d_ep = dist(q, row(ep));
+        let d_ep = q_dist(ep);
         // candidates: min-heap (closest first); results: max-heap (worst on top).
         let mut cand: BinaryHeap<Reverse<Scored>> = BinaryHeap::new();
         let mut res: BinaryHeap<Scored> = BinaryHeap::new();
@@ -358,7 +382,7 @@ impl Hnsw {
                 if vis.check_and_mark(nb) {
                     continue;
                 }
-                let d = dist(q, row(nb));
+                let d = q_dist(nb);
                 let worst = res.peek().map(|s| s.0).unwrap_or(f32::INFINITY);
                 if res.len() < ef || d < worst {
                     cand.push(Reverse(Scored(d, nb)));
@@ -374,26 +398,8 @@ impl Hnsw {
         out
     }
 
-    /// Generic top-of-graph descent + level-0 beam over a row accessor.
-    fn search_inner<'a>(
-        &self,
-        row: &dyn Fn(u32) -> &'a [f32],
-        q: &[f32],
-        ef: usize,
-    ) -> Vec<u32> {
-        if self.entry_point == NO_ENTRY || ef == 0 {
-            return Vec::new();
-        }
-        let mut vis = Visited::new(self.nodes.len());
-        let mut w = self.entry_point;
-        let top = self.nodes[w as usize].level();
-        // Greedy descent (ef = 1) from the top level down to level 1.
-        for lc in (1..=top).rev() {
-            let best = self.search_layer(q, row, w, 1, lc, &mut vis);
-            w = best[0].1;
-        }
-        let res = self.search_layer(q, row, w, ef, 0, &mut vis);
-        res.into_iter().map(|(_, id)| id).collect()
+    fn search_inner_by<F: Fn(u32) -> f32 + ?Sized>(&self, q_dist: &F, ef: usize) -> Vec<u32> {
+        self.search_scored_by(q_dist, ef).into_iter().map(|(_, id)| id).collect()
     }
 
     /// Approximate top-`ef` candidate row ids for query `q` (L2-normalized;
@@ -404,7 +410,7 @@ impl Hnsw {
         if vectors.len() != self.nodes.len() {
             return Vec::new();
         }
-        self.search_inner(&|i| vectors[i as usize].as_slice(), q, ef)
+        self.search_inner_by(&|i| dist(q, vectors[i as usize].as_slice()), ef)
     }
 
     /// Flat-layout search for `VecIndex` (n_rows * dim row-major).
@@ -412,11 +418,144 @@ impl Hnsw {
         if dim == 0 || q.len() != dim || flat.len() != self.nodes.len() * dim {
             return Vec::new();
         }
-        self.search_inner(&|i| &flat[i as usize * dim..(i as usize + 1) * dim], q, ef)
+        self.search_inner_by(
+            &|i| {
+                let at = i as usize * dim;
+                dist(q, &flat[at..at + dim])
+            },
+            ef,
+        )
     }
 
-    /// Serializes the graph via tmp+rename (atomic).
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+    /// Search with query-to-node distances; returns `(distance, local id)` sorted
+    /// by (distance, id) ascending.
+    pub(crate) fn search_scored_by<F: Fn(u32) -> f32 + ?Sized>(&self, q_dist: &F, ef: usize) -> Vec<(f32, u32)> {
+        if self.entry_point == NO_ENTRY || ef == 0 || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut vis = Visited::new(self.nodes.len());
+        let mut w = self.entry_point;
+        let top = self.nodes[w as usize].level();
+        for lc in (1..=top).rev() {
+            let best = self.search_layer_by(q_dist, w, 1, lc, &mut vis);
+            w = best[0].1;
+        }
+        self.search_layer_by(q_dist, w, ef, 0, &mut vis)
+    }
+
+    /// Concurrent shared-graph parallel insert over `pair_dist` (row `i` is
+    /// node `i`), like hnswlib's parallel build: workers pull node ids from an
+    /// atomic counter and insert directly into one shared graph so they see
+    /// each other's links immediately (no batch barriers or frozen snapshots).
+    /// Each node slot is an `RwLock` and no path ever holds more than one node
+    /// lock at a time (vector distances touch no graph locks), so it is
+    /// deadlock-free. Topology depends on thread interleaving; search tie
+    /// ordering on a built/loaded graph is deterministic. Used for int8 sidecar
+    /// builds; `Hnsw::build` / `build_by` stay serial and byte-deterministic.
+    pub(crate) fn build_concurrent<D: Fn(u32, u32) -> f32 + Sync>(
+        n: usize,
+        dim: usize,
+        pair_dist: &D,
+        opts: &HnswOptions,
+    ) -> Self {
+        if n == 0 || dim == 0 {
+            return Self::empty(opts.m, opts.m0);
+        }
+        if n < 256 {
+            return Self::build_by(n, dim, pair_dist, opts);
+        }
+        let m = opts.m.max(1);
+        let m0 = opts.m0.max(m);
+        let ef_c = opts.ef_construction.max(1);
+        let inv_ln_m = 1.0 / (m as f64).ln();
+        let mut rng = XorShift64::seeded(n, dim);
+        let levels: Vec<u8> = (0..n)
+            .map(|_| {
+                let u = rng.next_unit_open1();
+                ((-u.ln() * inv_ln_m).floor() as u64).min(MAX_LEVEL as u64) as u8
+            })
+            .collect();
+
+        let mut slots: Vec<RwLock<Option<NodeLevels>>> = Vec::with_capacity(n);
+        for &level in &levels {
+            slots.push(RwLock::new(Some(NodeLevels { nbrs: vec![Vec::new(); level as usize + 1] })));
+        }
+        // Node 0 pre-linked with empty lists anchors the shared graph.
+        let entry: RwLock<(u32, u8)> = RwLock::new((0u32, levels[0]));
+        let next = AtomicUsize::new(1);
+        let workers = rayon::current_num_threads().max(1);
+
+        (0..workers).into_par_iter().for_each(|_| {
+            let mut vis = Visited::new(n);
+            loop {
+                let id_usize = next.fetch_add(1, Ordering::Relaxed);
+                if id_usize >= n {
+                    break;
+                }
+                let id = id_usize as u32;
+                let level = levels[id_usize];
+                let (ep0, max_l) = *entry.read().unwrap_or_else(|e| e.into_inner());
+                let mut w = ep0;
+                let mut lc = max_l;
+                while lc > level {
+                    let best = concurrent_search_layer(&slots, &|nb| pair_dist(id, nb), w, 1, lc, &mut vis);
+                    w = best[0].1;
+                    lc -= 1;
+                }
+                let top = max_l.min(level);
+                let mut own: Vec<Vec<u32>> = vec![Vec::new(); level as usize + 1];
+                for l in (0..=top).rev() {
+                    let cands =
+                        concurrent_search_layer(&slots, &|nb| pair_dist(id, nb), w, ef_c, l, &mut vis);
+                    let mmax = if l == 0 { m0 } else { m };
+                    own[l as usize] = select_neighbors(&cands, mmax, pair_dist);
+                    w = cands[0].1;
+                }
+                // Publish this node's own neighbor lists before exposing it via backedges.
+                {
+                    let mut guard = slots[id_usize].write().unwrap_or_else(|e| e.into_inner());
+                    *guard = Some(NodeLevels { nbrs: own.clone() });
+                }
+                for l in (0..=top).rev() {
+                    let lc_u8 = l as u8;
+                    let mmax = if l == 0 { m0 } else { m };
+                    for &nb in &own[l as usize] {
+                        let mut guard = slots[nb as usize].write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(node) = guard.as_mut() {
+                            if let Some(nbrs) = node.nbrs.get_mut(lc_u8 as usize) {
+                                nbrs.push(id);
+                                if nbrs.len() > mmax {
+                                    let mut d: Vec<(f32, u32)> =
+                                        nbrs.iter().map(|&x| (pair_dist(nb, x), x)).collect();
+                                    d.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                                    *nbrs = select_neighbors(&d, mmax, pair_dist);
+                                }
+                            }
+                        }
+                    }
+                }
+                if level > max_l {
+                    let mut ent = entry.write().unwrap_or_else(|e| e.into_inner());
+                    if level > ent.1 {
+                        *ent = (id, level);
+                    }
+                }
+            }
+        });
+
+        let (entry_point, _) = *entry.read().unwrap_or_else(|e| e.into_inner());
+        let nodes: Vec<NodeLevels> = slots
+            .into_iter()
+            .map(|lock| {
+                lock.into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_default()
+            })
+            .collect();
+        Hnsw { m: m as u32, m0: m0 as u32, entry_point, nodes }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
@@ -432,21 +571,11 @@ impl Hnsw {
                 }
             }
         }
-        let tmp = path.with_extension("cihnsw.tmp");
-        {
-            let mut f = fs::File::create(&tmp)
-                .with_context(|| format!("create {}", tmp.display()))?;
-            f.write_all(&out)?;
-            f.sync_all().ok();
-        }
-        fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
-        Ok(())
+        out
     }
 
-    /// Loads a graph written by [`Hnsw::save`].
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let buf = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        let bad = || anyhow!("{}: corrupt .cihnsw file", path.display());
+    fn from_bytes(buf: &[u8]) -> anyhow::Result<Self> {
+        let bad = || anyhow!("corrupt .cihnsw graph");
         let mut off = 0usize;
         let take = |off: &mut usize, n: usize| -> anyhow::Result<&[u8]> {
             let s = buf.get(*off..off.checked_add(n).ok_or_else(bad)?).ok_or_else(bad)?;
@@ -467,7 +596,7 @@ impl Hnsw {
             "entry_point out of range"
         );
 
-        let mut nodes = Vec::with_capacity(n_nodes);
+        let mut nodes = Vec::new();
         for _ in 0..n_nodes {
             let level = take(&mut off, 1)?[0];
             ensure!(level <= MAX_LEVEL, "level {level} exceeds cap");
@@ -488,6 +617,13 @@ impl Hnsw {
             }
             nodes.push(NodeLevels { nbrs });
         }
+        for node in &nodes {
+            for (lc, list) in node.nbrs.iter().enumerate() {
+                for &nb in list {
+                    ensure!(nodes[nb as usize].nbrs.len() > lc, "neighbor level out of range");
+                }
+            }
+        }
         ensure!(off == buf.len(), "trailing bytes in .cihnsw");
 
         Ok(Hnsw {
@@ -496,6 +632,190 @@ impl Hnsw {
             entry_point: if n_nodes == 0 { NO_ENTRY } else { entry_point },
             nodes,
         })
+    }
+
+    /// Serializes the graph via tmp+rename (atomic).
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        write_atomic(path, &self.to_bytes())
+    }
+
+    /// Loads a graph written by [`Hnsw::save`].
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let buf = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        Self::from_bytes(&buf).with_context(|| format!("load {}", path.display()))
+    }
+}
+
+fn concurrent_search_layer<F: Fn(u32) -> f32 + ?Sized>(
+    slots: &[RwLock<Option<NodeLevels>>],
+    q_dist: &F,
+    ep: u32,
+    ef: usize,
+    lc: u8,
+    vis: &mut Visited,
+) -> Vec<(f32, u32)> {
+    let ef = ef.max(1);
+    vis.reset();
+    vis.check_and_mark(ep);
+    let d_ep = q_dist(ep);
+    let mut cand: BinaryHeap<Reverse<Scored>> = BinaryHeap::new();
+    let mut res: BinaryHeap<Scored> = BinaryHeap::new();
+    cand.push(Reverse(Scored(d_ep, ep)));
+    res.push(Scored(d_ep, ep));
+
+    while let Some(Reverse(c)) = cand.pop() {
+        let worst = res.peek().map(|s| s.0).unwrap_or(f32::INFINITY);
+        if res.len() >= ef && c.0 > worst {
+            break;
+        }
+        let guard = slots[c.1 as usize].read().unwrap_or_else(|e| e.into_inner());
+        if let Some(nbrs) = guard.as_ref().and_then(|node| node.nbrs.get(lc as usize)) {
+            // Hold only this read lock; q_dist never touches the graph locks.
+            for &nb in nbrs {
+                if vis.check_and_mark(nb) {
+                    continue;
+                }
+                let d = q_dist(nb);
+                let worst = res.peek().map(|s| s.0).unwrap_or(f32::INFINITY);
+                if res.len() < ef || d < worst {
+                    cand.push(Reverse(Scored(d, nb)));
+                    res.push(Scored(d, nb));
+                    if res.len() > ef {
+                        res.pop();
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<(f32, u32)> = res.into_iter().map(|s| (s.0, s.1)).collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+/// Per-writer unique temp path next to `path` (pid + nanos + atomic counter),
+/// opened with `create_new` so two writers can never share or truncate the same
+/// temp file. Ends in `.tmp` so the stale-temp sweeper still recognizes it.
+fn create_unique_sidecar_tmp(path: &Path) -> anyhow::Result<(std::path::PathBuf, fs::File)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..64 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut tmp_name = path.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.{}.{}.tmp", std::process::id(), nanos, seq));
+        let tmp = std::path::PathBuf::from(tmp_name);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+        }
+    }
+    Err(anyhow!("could not create a unique sidecar temp file"))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let (tmp, f) = create_unique_sidecar_tmp(path)?;
+    let res = (|| {
+        let mut f = f;
+        f.write_all(bytes)?;
+        f.sync_all().ok();
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        // Only ever remove this writer's own unique temp — never a shared `.tmp`.
+        fs::remove_file(&tmp).ok();
+    }
+    res
+}
+
+/// ANN graph over an int8 segment's rows: one `Hnsw` graph over all nodes,
+/// built with concurrent shared-graph parallel insertion and queried over stored
+/// distances computed directly from the mapped int8 rows by the caller.
+pub(crate) struct QuantHnsw {
+    n_nodes: usize,
+    dim: usize,
+    graph: Hnsw,
+}
+
+impl QuantHnsw {
+    /// Segment-graph build uses the shared `HnswOptions` m/m0/ef_construction
+    /// defaults with concurrent shared-graph parallel insertion.
+    pub(crate) fn build<P: Fn(u32, u32) -> f32 + Sync>(
+        n_nodes: usize,
+        dim: usize,
+        pair_dist: &P,
+    ) -> Self {
+        let opts = HnswOptions::default();
+        let graph = Hnsw::build_concurrent(n_nodes, dim, pair_dist, &opts);
+        QuantHnsw { n_nodes: graph.n_nodes(), dim, graph }
+    }
+
+    pub(crate) fn n_nodes(&self) -> usize {
+        self.graph.n_nodes()
+    }
+
+    /// Up to `ef` global row ids sorted by `(graph distance, row id)` ascending.
+    pub(crate) fn search_by<F: Fn(u32) -> f32>(&self, q_dist: &F, ef: usize) -> Vec<u32> {
+        self.graph
+            .search_scored_by(q_dist, ef)
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    /// Persist alongside the segment; `seg_stamp` is `(len, mtime_nanos)`
+    /// of the segment file this graph was built from.
+    pub(crate) fn save(&self, path: &Path, seg_stamp: (u64, u64)) -> anyhow::Result<()> {
+        let graph = self.graph.to_bytes();
+        let mut out = Vec::with_capacity(40 + graph.len());
+        out.extend_from_slice(QUANT_MAGIC);
+        out.extend_from_slice(&seg_stamp.0.to_le_bytes());
+        out.extend_from_slice(&seg_stamp.1.to_le_bytes());
+        out.extend_from_slice(&(self.n_nodes as u32).to_le_bytes());
+        out.extend_from_slice(&(self.dim as u32).to_le_bytes());
+        out.extend_from_slice(&(graph.len() as u64).to_le_bytes());
+        out.extend_from_slice(&graph);
+        write_atomic(path, &out)
+    }
+
+    /// Load and validate a sidecar against the current segment identity.
+    pub(crate) fn load(
+        path: &Path,
+        seg_stamp: (u64, u64),
+        expected_n: usize,
+        expected_dim: usize,
+    ) -> anyhow::Result<Self> {
+        let buf = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let bad = || anyhow!("corrupt .cihnsw2 sidecar");
+        let mut off = 0usize;
+        let take = |off: &mut usize, n: usize| -> anyhow::Result<&[u8]> {
+            let s = buf.get(*off..off.checked_add(n).ok_or_else(bad)?).ok_or_else(bad)?;
+            *off += n;
+            Ok(s)
+        };
+        let u32_at = |off: &mut usize| -> anyhow::Result<u32> {
+            Ok(u32::from_le_bytes(take(off, 4)?.try_into().unwrap()))
+        };
+        let u64_at = |off: &mut usize| -> anyhow::Result<u64> {
+            Ok(u64::from_le_bytes(take(off, 8)?.try_into().unwrap()))
+        };
+
+        ensure!(take(&mut off, 8)? == QUANT_MAGIC, "bad .cihnsw2 magic");
+        let file_len = u64_at(&mut off)?;
+        let mtime_ns = u64_at(&mut off)?;
+        ensure!(file_len == seg_stamp.0 && mtime_ns == seg_stamp.1, "stale .cihnsw2 segment stamp");
+        let n_nodes = u32_at(&mut off)? as usize;
+        let dim = u32_at(&mut off)? as usize;
+        ensure!(n_nodes == expected_n && dim == expected_dim && dim > 0, "sidecar shape mismatch");
+        let graph_len = usize::try_from(u64_at(&mut off)?).map_err(|_| bad())?;
+        let graph = Hnsw::from_bytes(take(&mut off, graph_len)?)?;
+        ensure!(off == buf.len(), "trailing bytes in .cihnsw2");
+        ensure!(graph.n_nodes() == n_nodes, "graph node count mismatch");
+        Ok(QuantHnsw { n_nodes, dim, graph })
     }
 }
 
@@ -643,5 +963,115 @@ mod tests {
         let vectors = random_vectors(50, 8, 42);
         let h = Hnsw::build(&vectors, &opts);
         assert!(h.search(&vectors[..10], &[0.0; 8], 10).is_empty());
+    }
+
+    #[test]
+    fn quant_hnsw_concurrent_build_recall_roundtrip_and_stale_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (n, dim, k) = (5_000usize, 128usize, 10usize);
+        let vectors = random_vectors(n, dim, 0xABCD1234EF567890);
+        let queries = random_vectors(20, dim, 0x1029384756ABCDEF);
+        let pair_dist = |a: u32, b: u32| dist(&vectors[a as usize], &vectors[b as usize]);
+
+        let h = QuantHnsw::build(n, dim, &pair_dist);
+        assert_eq!(h.n_nodes(), n);
+        let path = tmp.path().join("seg.cihnsw");
+        let stamp = (12_345_678u64, 987_654_321u64);
+        h.save(&path, stamp).unwrap();
+
+        let loaded = QuantHnsw::load(&path, stamp, n, dim).unwrap();
+        let ef = (k * 80).max(800);
+        let mut recall = 0.0;
+        for q in &queries {
+            let approx = loaded.search_by(&|id| dist(q, &vectors[id as usize]), ef);
+            let b = h.search_by(&|id| dist(q, &vectors[id as usize]), ef);
+            assert_eq!(approx, b, "reloaded sidecar gives identical candidates");
+            assert_eq!(approx.len(), ef);
+            let mut rescored: Vec<(f32, u32)> =
+                approx.iter().map(|&id| (dist(q, &vectors[id as usize]), id)).collect();
+            rescored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let top: std::collections::BTreeSet<u32> =
+                rescored.into_iter().take(k).map(|(_, id)| id).collect();
+            let truth: std::collections::BTreeSet<u32> = brute_force_topk(&vectors, q, k).into_iter().collect();
+            recall += top.intersection(&truth).count() as f64 / k as f64;
+        }
+        recall /= queries.len() as f64;
+        assert!(recall >= 0.95, "parallel int8 ANN recall@10 {recall:.4} < 0.95");
+
+        let h2 = QuantHnsw::build(n, dim, &pair_dist);
+        let path2 = tmp.path().join("seg2.cihnsw");
+        h2.save(&path2, stamp).unwrap();
+        assert_eq!(h2.n_nodes(), n);
+        assert_eq!(loaded.search_by(&|id| dist(&queries[0], &vectors[id as usize]), ef),
+            h.search_by(&|id| dist(&queries[0], &vectors[id as usize]), ef));
+
+        assert!(QuantHnsw::load(&path, (stamp.0 + 1, stamp.1), n, dim).is_err(), "stale stamp rejected");
+        assert!(QuantHnsw::load(&path, stamp, n - 1, dim).is_err(), "stale row count rejected");
+        let mut raw = fs::read(&path).unwrap();
+        raw.truncate(raw.len() - 7);
+        fs::write(&path, raw).unwrap();
+        assert!(QuantHnsw::load(&path, stamp, n, dim).is_err(), "truncated sidecar rejected");
+    }
+
+    #[test]
+    fn concurrent_sidecar_saves_unique_temps_and_clean_only_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (n, dim) = (800usize, 32usize);
+        let v1 = random_vectors(n, dim, 0x1111_AAAA);
+        let v2 = random_vectors(n, dim, 0x2222_BBBB);
+        let g1 = QuantHnsw::build(n, dim, &|a, b| dist(&v1[a as usize], &v1[b as usize]));
+        let g2 = QuantHnsw::build(n, dim, &|a, b| dist(&v2[a as usize], &v2[b as usize]));
+        let stamp = (987_654_321u64, 123_456_789_000u64);
+        let hpath = tmp.path().join("shared.cihnsw");
+
+        let decoy = {
+            let mut s = hpath.as_os_str().to_owned();
+            s.push(".tmp");
+            std::path::PathBuf::from(s)
+        };
+        fs::write(&decoy, b"another writers shared tmp").unwrap();
+        let decoy2 = tmp.path().join("legacy.pid.123.tmp");
+        fs::write(&decoy2, b"another writers unique tmp").unwrap();
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let g = if i % 2 == 0 { &g1 } else { &g2 };
+                let hp = &hpath;
+                handles.push(s.spawn(move || g.save(hp, stamp)));
+            }
+            for h in handles {
+                h.join().expect("writer thread did not panic").expect("concurrent sidecar save failed");
+            }
+        });
+
+        // Final file is always a complete graph from one of the writers.
+        let loaded = QuantHnsw::load(&hpath, stamp, n, dim).unwrap();
+        assert_eq!(loaded.n_nodes(), n);
+        assert_eq!(fs::read(&decoy).unwrap(), b"another writers shared tmp", "decoy shared temp untouched");
+        assert_eq!(fs::read(&decoy2).unwrap(), b"another writers unique tmp", "other unique temp untouched");
+
+        let leftover_tmps: Vec<std::path::PathBuf> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tmp")) && p != &decoy && p != &decoy2)
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leaked sidecar temp files: {leftover_tmps:?}");
+
+        // A failing rename (destination is a non-empty directory) cleans ONLY
+        // its own temp and never touches decoys, the published sidecar, or dir contents.
+        let bad_dest = tmp.path().join("blocked.cihnsw");
+        fs::create_dir_all(&bad_dest).unwrap();
+        fs::write(bad_dest.join("keep.txt"), b"keep me").unwrap();
+        assert!(g1.save(&bad_dest, stamp).is_err(), "rename over non-empty directory must fail");
+        assert_eq!(fs::read(bad_dest.join("keep.txt")).unwrap(), b"keep me");
+        assert_eq!(fs::read(&decoy).unwrap(), b"another writers shared tmp");
+        assert!(QuantHnsw::load(&hpath, stamp, n, dim).is_ok(), "published sidecar still intact");
+        let leftover_tmps: Vec<std::path::PathBuf> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".tmp")) && p != &decoy && p != &decoy2)
+            .collect();
+        assert!(leftover_tmps.is_empty(), "failed writer leaked temp files: {leftover_tmps:?}");
     }
 }

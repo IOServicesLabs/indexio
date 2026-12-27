@@ -1,0 +1,18 @@
+[package]
+name = "indexio-scip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Bounded SCIP protobuf and LSIF JSON ingestion into normalized compiler-index records"
+
+[dependencies]
+scip = { workspace = true }
+protobuf = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }

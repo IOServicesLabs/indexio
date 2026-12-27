@@ -31,11 +31,19 @@ fn make_doc(i: u32, repo_id: u32, content: Vec<u8>) -> (DocMeta, Vec<u8>, Extrac
                 kind: SymbolKind::Fn,
                 line: 1,
                 col: 0,
-                scope: if i % 2 == 0 { String::new() } else { "MyStruct".into() },
+                scope: if i % 2 == 0 {
+                    String::new()
+                } else {
+                    "MyStruct".into()
+                },
             },
             SymbolRec {
                 name: "SharedName".into(),
-                kind: if i % 2 == 0 { SymbolKind::Struct } else { SymbolKind::Method },
+                kind: if i % 2 == 0 {
+                    SymbolKind::Struct
+                } else {
+                    SymbolKind::Method
+                },
                 line: 10,
                 col: 0,
                 scope: format!("mod_{}", i % 3),
@@ -48,6 +56,7 @@ fn make_doc(i: u32, repo_id: u32, content: Vec<u8>) -> (DocMeta, Vec<u8>, Extrac
         }],
         raw_len: content.len() as u32,
         lang: Lang::Rust,
+        ..Default::default()
     };
     let meta = DocMeta {
         blob: BlobId::from_content(&content),
@@ -60,10 +69,8 @@ fn make_doc(i: u32, repo_id: u32, content: Vec<u8>) -> (DocMeta, Vec<u8>, Extrac
 }
 
 fn default_content(i: u32) -> Vec<u8> {
-    format!(
-        "fn func_{i}() {{\n    helper();\n    println!(\"hello world number {i}\");\n}}\n"
-    )
-    .into_bytes()
+    format!("fn func_{i}() {{\n    helper();\n    println!(\"hello world number {i}\");\n}}\n")
+        .into_bytes()
 }
 
 #[test]
@@ -99,13 +106,20 @@ fn write_open_roundtrip() {
     assert_eq!(meta.repos, vec!["repo-a".to_string()]);
     let expect_raw: u64 = docs.iter().map(|(_, c, _)| c.len() as u64).sum();
     assert_eq!(meta.total_raw_bytes, expect_raw);
-    assert!(meta.gram_stats.is_empty(), "gram stats are no longer stored in META");
+    assert!(
+        meta.gram_stats.is_empty(),
+        "gram stats are no longer stored in META"
+    );
     assert!(meta.zstd_dict.is_none()); // exactly 100 docs => no dict
     assert!(!meta.created.is_empty());
 
     // content byte-identical
     for (i, (_, content, _)) in docs.iter().enumerate() {
-        assert_eq!(&shard.content(i as u32).unwrap(), content, "content doc {i}");
+        assert_eq!(
+            &shard.content(i as u32).unwrap(),
+            content,
+            "content doc {i}"
+        );
     }
 
     // doc meta roundtrip
@@ -170,7 +184,10 @@ fn write_open_roundtrip() {
     }
     let mut expect: Vec<(Vec<u8>, u64)> = df.into_iter().collect();
     expect.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let expect: Vec<(String, u64)> = expect.into_iter().map(|(g, c)| (String::from_utf8_lossy(&g).into_owned(), c)).collect();
+    let expect: Vec<(String, u64)> = expect
+        .into_iter()
+        .map(|(g, c)| (String::from_utf8_lossy(&g).into_owned(), c))
+        .collect();
     assert_eq!(shard.gram_stats(usize::MAX), expect);
     assert_eq!(shard.gram_stats(25), expect[..25]);
     assert!(shard.gram_stats(0).is_empty());
@@ -242,7 +259,11 @@ fn tombstones_union_across_writers() {
     assert!(c.tombstones().contains(1), "a's deletion lost");
     assert!(c.tombstones().contains(4));
     assert_eq!(c.tombstones().len(), 2);
-    assert_eq!(a.tombstones_on_disk().len(), 2, "a sees b's write through the shared mapping");
+    assert_eq!(
+        a.tombstones_on_disk().len(),
+        2,
+        "a sees b's write through the shared mapping"
+    );
 }
 
 #[test]
@@ -308,7 +329,7 @@ fn duplicate_repo_path_newest_shard_wins() {
         w.finish(&["repo-a".to_string()]).unwrap();
     }
     sleep(Duration::from_millis(1100)); // ensure distinct created_unix
-    // newer shard with same (repo, path)
+                                        // newer shard with same (repo, path)
     {
         let mut w = ShardWriter::new(dir.path()).unwrap();
         let (m, c, a) = make_doc(42, 0, b"new version of the file!!".to_vec());
@@ -324,7 +345,10 @@ fn duplicate_repo_path_newest_shard_wins() {
     let (si, docid, dm) = visible.into_iter().next().unwrap();
     assert_eq!(si, 0, "newest shard is index 0");
     assert_eq!(dm.path, "src/file_42.rs");
-    assert_eq!(set.content(si, docid).unwrap(), b"new version of the file!!");
+    assert_eq!(
+        set.content(si, docid).unwrap(),
+        b"new version of the file!!"
+    );
 }
 
 #[test]
@@ -332,7 +356,7 @@ fn merge_applies_tombstones_and_keeps_postings() {
     let dir = tempfile::tempdir().unwrap();
 
     let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new(); // path -> content (live)
-    // shard 1 (oldest): docs 0..20, tombstone 3 of them
+                                                                   // shard 1 (oldest): docs 0..20, tombstone 3 of them
     {
         let mut w = ShardWriter::new(dir.path()).unwrap();
         for i in 0..20u32 {
@@ -355,7 +379,8 @@ fn merge_applies_tombstones_and_keeps_postings() {
             w.add_doc(&m, &c, &a).unwrap();
             expected.insert(m.path.clone(), c.clone());
         }
-        w.finish(&["repo-a".to_string(), "repo-b".to_string()]).unwrap();
+        w.finish(&["repo-a".to_string(), "repo-b".to_string()])
+            .unwrap();
     }
     sleep(Duration::from_millis(1100));
     // shard 3 (newest): docs 40..60, each several times the size of the
@@ -378,7 +403,11 @@ fn merge_applies_tombstones_and_keeps_postings() {
     let mut set = ShardSet::open_dir(dir.path()).unwrap();
     assert_eq!(set.len(), 3);
     assert_eq!(set.doc_count(), 57);
-    let old_paths: Vec<_> = set.shards().iter().map(|s| s.path().to_path_buf()).collect();
+    let old_paths: Vec<_> = set
+        .shards()
+        .iter()
+        .map(|s| s.path().to_path_buf())
+        .collect();
 
     set.merge(dir.path(), 2).unwrap();
 
@@ -394,9 +423,16 @@ fn merge_applies_tombstones_and_keeps_postings() {
     assert_eq!(visible.len(), 57);
     for (si, docid, dm) in &visible {
         let content = set.content(*si, *docid).unwrap();
-        assert_eq!(&content, expected.get(&dm.path).unwrap(), "path {}", dm.path);
+        assert_eq!(
+            &content,
+            expected.get(&dm.path).unwrap(),
+            "path {}",
+            dm.path
+        );
         // deleted docs are gone entirely
-        assert!(dm.path != "src/file_0.rs" && dm.path != "src/file_1.rs" && dm.path != "src/file_2.rs");
+        assert!(
+            dm.path != "src/file_0.rs" && dm.path != "src/file_1.rs" && dm.path != "src/file_2.rs"
+        );
     }
 
     // postings correct after merge: gram "hel" appears in every doc
@@ -412,7 +448,10 @@ fn merge_applies_tombstones_and_keeps_postings() {
     assert_eq!(sc.len(), 57);
 
     // repo table unioned: a doc from shard 2 (repo-b) resolves its repo name
-    let doc20 = visible.iter().find(|(_, _, dm)| dm.path == "src/file_20.rs").unwrap();
+    let doc20 = visible
+        .iter()
+        .find(|(_, _, dm)| dm.path == "src/file_20.rs")
+        .unwrap();
     let shard = set.shard(doc20.0).unwrap();
     assert_eq!(shard.meta().repos[doc20.2.repo_id as usize], "repo-b");
 
@@ -441,7 +480,8 @@ fn merge_folds_young_deltas_and_leaves_the_big_shard() {
         let mut w = ShardWriter::new(dir.path()).unwrap();
         let i = if k == 0 { 5 } else { 1000 + k };
         let (m, _, a) = make_doc(i, 0, default_content(i));
-        w.add_doc(&m, format!("fn edited_{k}() {{}}\n").as_bytes(), &a).unwrap();
+        w.add_doc(&m, format!("fn edited_{k}() {{}}\n").as_bytes(), &a)
+            .unwrap();
         w.finish(&["repo-a".to_string()]).unwrap();
         if k == 0 {
             Shard::open(&base).unwrap().delete_docs(&[5]).unwrap();
@@ -451,11 +491,21 @@ fn merge_folds_young_deltas_and_leaves_the_big_shard() {
     assert_eq!(set.len(), 7);
     set.merge(dir.path(), 3).unwrap();
     assert_eq!(set.len(), 3);
-    assert!(base.exists(), "the big shard is not rewritten for five small deltas");
+    assert!(
+        base.exists(),
+        "the big shard is not rewritten for five small deltas"
+    );
     let visible = set.visible_docs();
     assert_eq!(visible.len(), 205);
-    let f5 = visible.iter().find(|(_, _, dm)| dm.path == "src/file_5.rs").unwrap();
-    assert_eq!(set.content(f5.0, f5.1).unwrap(), b"fn edited_0() {}\n", "the delta's version wins");
+    let f5 = visible
+        .iter()
+        .find(|(_, _, dm)| dm.path == "src/file_5.rs")
+        .unwrap();
+    assert_eq!(
+        set.content(f5.0, f5.1).unwrap(),
+        b"fn edited_0() {}\n",
+        "the delta's version wins"
+    );
     // reopened from disk: same view
     let set2 = ShardSet::open_dir(dir.path()).unwrap();
     assert_eq!(set2.visible_docs().len(), 205);
@@ -482,20 +532,41 @@ fn merge_forwards_tombstones_written_behind_its_back() {
     assert_eq!(set.visible_docs().len(), 15);
 
     // the other process: docs 1 and 3 of the oldest shard, doc 2 of the newest
-    Shard::open(&shard_paths[0]).unwrap().delete_docs(&[1, 3]).unwrap();
-    Shard::open(&shard_paths[2]).unwrap().delete_docs(&[2]).unwrap();
+    Shard::open(&shard_paths[0])
+        .unwrap()
+        .delete_docs(&[1, 3])
+        .unwrap();
+    Shard::open(&shard_paths[2])
+        .unwrap()
+        .delete_docs(&[2])
+        .unwrap();
     let gone = ["src/file_1.rs", "src/file_3.rs", "src/file_22.rs"];
 
     set.merge(dir.path(), 1).unwrap();
     assert_eq!(set.len(), 1);
-    assert_eq!(set.shards()[0].doc_count(), 15, "the compound holds every doc the merge had read");
-    assert_eq!(set.shards()[0].tombstones().len(), 3, "and the tombstones that landed meanwhile");
+    assert_eq!(
+        set.shards()[0].doc_count(),
+        15,
+        "the compound holds every doc the merge had read"
+    );
+    assert_eq!(
+        set.shards()[0].tombstones().len(),
+        3,
+        "and the tombstones that landed meanwhile"
+    );
     assert_eq!(set.doc_count(), 12);
     for set in [set, ShardSet::open_dir(dir.path()).unwrap()] {
-        let visible: BTreeSet<String> = set.visible_docs().into_iter().map(|(_, _, dm)| dm.path.clone()).collect();
+        let visible: BTreeSet<String> = set
+            .visible_docs()
+            .into_iter()
+            .map(|(_, _, dm)| dm.path.clone())
+            .collect();
         assert_eq!(visible.len(), 12);
         for path in gone {
-            assert!(!visible.contains(path), "{path} came back to life in the compound");
+            assert!(
+                !visible.contains(path),
+                "{path} came back to life in the compound"
+            );
         }
         // lookups go by the same bitmap
         assert!(set.symbol_postings("func_22").is_empty());
@@ -555,10 +626,10 @@ fn full_decode_matches_cursor() {
 /// totals, lookups, postings, symbols and calls; with and without an ACL.
 #[test]
 fn open_over_matches_open_layers() {
+    use indexio_index::Visibility;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use indexio_index::Visibility;
 
     let base_dir = tempfile::tempdir().unwrap();
     let upper_dir = tempfile::tempdir().unwrap();
@@ -574,33 +645,71 @@ fn open_over_matches_open_layers() {
     // newer base shard: a new version of file_0 (repo-a) and file_3 (repo-b)
     let mut w = ShardWriter::new(base_dir.path()).unwrap();
     for i in [0u32, 3] {
-        let (m, c, a) = make_doc(i, i % 2, format!("fn func_{i}() {{ helper(); /* v2 hello */ }}\n").into_bytes());
+        let (m, c, a) = make_doc(
+            i,
+            i % 2,
+            format!("fn func_{i}() {{ helper(); /* v2 hello */ }}\n").into_bytes(),
+        );
         w.add_doc(&m, &c, &a).unwrap();
     }
     w.finish(&repos).unwrap();
     {
         // a tombstone in the base: file_5 is gone
         let mut set = ShardSet::open_dir(base_dir.path()).unwrap();
-        let (si, d, _) = set.visible_docs().into_iter().find(|(_, _, m)| m.path == "src/file_5.rs").unwrap();
+        let (si, d, _) = set
+            .visible_docs()
+            .into_iter()
+            .find(|(_, _, m)| m.path == "src/file_5.rs")
+            .unwrap();
         set.delete_docs(si, &[d]).unwrap();
     }
     // the user's overlay: file_2 changed, file_100 new (repo-a)
     let mut w = ShardWriter::new(upper_dir.path()).unwrap();
     for i in [2u32, 100] {
-        let (m, c, a) = make_doc(i, 0, format!("fn func_{i}() {{ helper(); /* mine hello */ }}\n").into_bytes());
+        let (m, c, a) = make_doc(
+            i,
+            0,
+            format!("fn func_{i}() {{ helper(); /* mine hello */ }}\n").into_bytes(),
+        );
         w.add_doc(&m, &c, &a).unwrap();
     }
     w.finish(&["repo-a".to_string()]).unwrap();
 
     let base = Arc::new(ShardSet::open_dir(base_dir.path()).unwrap());
-    let hidden: HashSet<(String, String)> = [("repo-a".to_string(), "src/file_4.rs".to_string())].into_iter().collect();
+    let hidden: HashSet<(String, String)> = [("repo-a".to_string(), "src/file_4.rs".to_string())]
+        .into_iter()
+        .collect();
     let only_a: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|r: &str| r == "repo-a");
-    let dirs = [upper_dir.path().to_path_buf(), base_dir.path().to_path_buf()];
+    let dirs = [
+        upper_dir.path().to_path_buf(),
+        base_dir.path().to_path_buf(),
+    ];
     let upper: Vec<PathBuf> = vec![upper_dir.path().to_path_buf()];
     for (label, upper, view) in [
-        ("overlay", upper.clone(), Visibility { hidden: hidden.clone(), allow: None }),
-        ("overlay + acl", upper.clone(), Visibility { hidden: hidden.clone(), allow: Some(only_a.clone()) }),
-        ("acl only", Vec::new(), Visibility { hidden: HashSet::new(), allow: Some(only_a.clone()) }),
+        (
+            "overlay",
+            upper.clone(),
+            Visibility {
+                hidden: hidden.clone(),
+                allow: None,
+            },
+        ),
+        (
+            "overlay + acl",
+            upper.clone(),
+            Visibility {
+                hidden: hidden.clone(),
+                allow: Some(only_a.clone()),
+            },
+        ),
+        (
+            "acl only",
+            Vec::new(),
+            Visibility {
+                hidden: HashSet::new(),
+                allow: Some(only_a.clone()),
+            },
+        ),
         ("nothing", Vec::new(), Visibility::default()),
     ] {
         let dirs: Vec<PathBuf> = upper.iter().cloned().chain([dirs[1].clone()]).collect();
@@ -608,10 +717,16 @@ fn open_over_matches_open_layers() {
         let new = ShardSet::open_over(&upper, Arc::clone(&base), view).unwrap();
         assert_eq!(old.len(), new.len(), "{label}");
         for i in 0..old.len() {
-            assert_eq!(old.shard(i).unwrap().path(), new.shard(i).unwrap().path(), "{label} shard {i}");
+            assert_eq!(
+                old.shard(i).unwrap().path(),
+                new.shard(i).unwrap().path(),
+                "{label} shard {i}"
+            );
         }
         let key = |v: &[(usize, u32, DocMeta)]| -> Vec<(usize, u32, String, u32, u32)> {
-            v.iter().map(|(si, d, m)| (*si, *d, m.path.clone(), m.repo_id, m.raw_len)).collect()
+            v.iter()
+                .map(|(si, d, m)| (*si, *d, m.path.clone(), m.repo_id, m.raw_len))
+                .collect()
         };
         let docs = old.visible_docs();
         assert_eq!(key(&docs), key(&new.visible_docs()), "{label}");
@@ -621,16 +736,41 @@ fn open_over_matches_open_layers() {
         for i in [0u32, 1, 2, 3, 4, 5, 6, 100, 999] {
             for r in &repos {
                 let p = format!("src/file_{i}.rs");
-                let want = docs.iter().find(|(si, _, m)| m.path == p && old.shard(*si).unwrap().meta().repos[m.repo_id as usize] == *r).map(|(si, d, _)| (*si, *d));
+                let want = docs
+                    .iter()
+                    .find(|(si, _, m)| {
+                        m.path == p
+                            && old.shard(*si).unwrap().meta().repos[m.repo_id as usize] == *r
+                    })
+                    .map(|(si, d, _)| (*si, *d));
                 assert_eq!(new.locate(r, &p), want, "{label} locate {r}:{p}");
                 assert_eq!(old.locate(r, &p), want, "{label} locate {r}:{p}");
             }
         }
-        assert_eq!(old.posting_doc_ids(b"hel"), new.posting_doc_ids(b"hel"), "{label}");
-        assert_eq!(old.posting_docs(b"elp"), new.posting_docs(b"elp"), "{label}");
-        assert_eq!(old.symbol_postings("SharedName"), new.symbol_postings("SharedName"), "{label}");
-        assert_eq!(old.call_postings("helper"), new.call_postings("helper"), "{label}");
-        let iter: Vec<_> = new.visible_iter().map(|(si, d, m)| (si, d, m.clone())).collect();
+        assert_eq!(
+            old.posting_doc_ids(b"hel"),
+            new.posting_doc_ids(b"hel"),
+            "{label}"
+        );
+        assert_eq!(
+            old.posting_docs(b"elp"),
+            new.posting_docs(b"elp"),
+            "{label}"
+        );
+        assert_eq!(
+            old.symbol_postings("SharedName"),
+            new.symbol_postings("SharedName"),
+            "{label}"
+        );
+        assert_eq!(
+            old.call_postings("helper"),
+            new.call_postings("helper"),
+            "{label}"
+        );
+        let iter: Vec<_> = new
+            .visible_iter()
+            .map(|(si, d, m)| (si, d, m.clone()))
+            .collect();
         assert_eq!(key(&iter), key(&docs), "{label}");
         for (si, d, _) in &docs {
             assert!(new.is_live(*si, *d), "{label}");

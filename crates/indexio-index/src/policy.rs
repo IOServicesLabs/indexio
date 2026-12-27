@@ -78,7 +78,11 @@ pub(crate) fn merge_window(stats: &[ShardStat], max_shards: usize) -> (usize, us
     let need = n - max_shards.max(1) + 1;
     let docs: u64 = stats.iter().map(|s| s.docs).sum();
     let dead: u64 = stats.iter().map(|s| s.dead).sum();
-    let (mut lo, hi) = if over_dead_share(dead, docs) { dead_window(stats, need) } else { tier_window(stats, need) };
+    let (mut lo, hi) = if over_dead_share(dead, docs) {
+        dead_window(stats, need)
+    } else {
+        tier_window(stats, need)
+    };
     while lo > 0 && stats[lo - 1].created == stats[lo].created {
         lo -= 1;
     }
@@ -94,7 +98,12 @@ fn over_dead_share(dead: u64, docs: u64) -> bool {
 fn cheapest_run(stats: &[ShardStat], need: usize) -> (usize, usize) {
     let n = stats.len();
     (0..=n - need)
-        .min_by_key(|&lo| (stats[lo..lo + need].iter().map(|s| s.bytes).sum::<u64>(), std::cmp::Reverse(lo)))
+        .min_by_key(|&lo| {
+            (
+                stats[lo..lo + need].iter().map(|s| s.bytes).sum::<u64>(),
+                std::cmp::Reverse(lo),
+            )
+        })
         .map_or((n - need, n), |lo| (lo, lo + need))
 }
 
@@ -112,7 +121,10 @@ fn dead_window(stats: &[ShardStat], need: usize) -> (usize, usize) {
     let n = stats.len();
     let over = |i: usize| over_dead_share(stats[i].dead, stats[i].docs);
     // the total is over the share, so at least one shard is
-    let seed = (0..n).filter(|&i| over(i)).max_by_key(|&i| (stats[i].dead, i)).unwrap_or(n - 1);
+    let seed = (0..n)
+        .filter(|&i| over(i))
+        .max_by_key(|&i| (stats[i].dead, i))
+        .unwrap_or(n - 1);
     let (mut lo, mut hi) = (seed, seed + 1);
     while lo > 0 && over(lo - 1) {
         lo -= 1;
@@ -121,7 +133,10 @@ fn dead_window(stats: &[ShardStat], need: usize) -> (usize, usize) {
         hi += 1;
     }
     while hi - lo < need {
-        match (lo.checked_sub(1).map(|i| stats[i].bytes), stats.get(hi).map(|s| s.bytes)) {
+        match (
+            lo.checked_sub(1).map(|i| stats[i].bytes),
+            stats.get(hi).map(|s| s.bytes),
+        ) {
             (Some(newer), Some(older)) if newer < older => lo -= 1,
             (_, Some(_)) => hi += 1,
             (Some(_), None) => lo -= 1,
@@ -153,18 +168,28 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     fn shard(bytes: u64, created: u64) -> ShardStat {
-        ShardStat { bytes, docs: (bytes / 20_000).max(1), dead: 0, created }
+        ShardStat {
+            bytes,
+            docs: (bytes / 20_000).max(1),
+            dead: 0,
+            created,
+        }
     }
 
     /// Shards newest first from sizes in MB, one second apart.
     fn layout(mb: &[f64]) -> Vec<ShardStat> {
         let n = mb.len() as u64;
-        mb.iter().enumerate().map(|(i, m)| shard((m * MB as f64) as u64, 1_000 + n - i as u64)).collect()
+        mb.iter()
+            .enumerate()
+            .map(|(i, m)| shard((m * MB as f64) as u64, 1_000 + n - i as u64))
+            .collect()
     }
 
     /// The shards of the live data dir on 2026-11-20 when a 0.1.14 server
     /// was about to compact (newest first, MB).
-    const LIVE: [f64; 13] = [0.25, 0.28, 0.26, 0.28, 0.26, 0.72, 0.33, 123.24, 73.61, 85.16, 1.27, 0.44, 210.53];
+    const LIVE: [f64; 13] = [
+        0.25, 0.28, 0.26, 0.28, 0.26, 0.72, 0.33, 123.24, 73.61, 85.16, 1.27, 0.44, 210.53,
+    ];
 
     #[test]
     fn deltas_merge_among_themselves_where_0_1_14_rewrote_the_large_compound() {
@@ -208,7 +233,10 @@ mod tests {
             for max in 1..n {
                 let (lo, hi) = merge_window(&s, max);
                 assert!(lo < hi && hi <= n, "n={n} max={max}: {lo}..{hi}");
-                assert!(n - (hi - lo) < max, "n={n} max={max}: {lo}..{hi} leaves too many");
+                assert!(
+                    n - (hi - lo) < max,
+                    "n={n} max={max}: {lo}..{hi} leaves too many"
+                );
             }
         }
     }
@@ -275,8 +303,16 @@ mod tests {
         to: usize,
         window: fn(&[ShardStat], usize) -> (usize, usize),
     }
-    const OLD: Rule = Rule { above: 12, to: 6, window: merge_window_0_1_14 };
-    const NEW: Rule = Rule { above: COMPACT_ABOVE, to: COMPACT_TO, window: merge_window };
+    const OLD: Rule = Rule {
+        above: 12,
+        to: 6,
+        window: merge_window_0_1_14,
+    };
+    const NEW: Rule = Rule {
+        above: COMPACT_ABOVE,
+        to: COMPACT_TO,
+        window: merge_window,
+    };
 
     #[derive(Debug, Default)]
     struct Outcome {
@@ -293,7 +329,10 @@ mod tests {
     impl Lcg {
         /// Uniform in [0, 1).
         fn next(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 33) as f64 / (1u64 << 31) as f64
         }
     }
@@ -308,7 +347,10 @@ mod tests {
         let mut shards = layout(base);
         let mut clock = shards.iter().map(|s| s.created).max().unwrap_or(0);
         let mut rng = Lcg(7);
-        let mut out = Outcome { max_shards: shards.len(), ..Default::default() };
+        let mut out = Outcome {
+            max_shards: shards.len(),
+            ..Default::default()
+        };
         for _ in 0..deltas {
             clock += 180; // every few minutes
             let size = ((0.1 + 0.9 * rng.next()) * MB as f64) as u64;
@@ -326,7 +368,10 @@ mod tests {
                 shards.splice(lo..hi, [compound]);
             }
         }
-        out.shards = shards.iter().map(|s| (s.bytes as f64 / MB as f64 * 10.0).round() / 10.0).collect();
+        out.shards = shards
+            .iter()
+            .map(|s| (s.bytes as f64 / MB as f64 * 10.0).round() / 10.0)
+            .collect();
         out
     }
 
@@ -350,13 +395,24 @@ mod tests {
         // two small old shards that sit between them
         let four = [123.24, 73.61, 85.16, 210.53];
         let live = [123.24, 73.61, 85.16, 1.27, 0.44, 210.53];
-        for (name, base, deltas) in [("four large shards", &four[..], 300), ("four large shards", &four[..], 2000), ("live layout", &live[..], 300), ("live layout", &live[..], 2000)] {
+        for (name, base, deltas) in [
+            ("four large shards", &four[..], 300),
+            ("four large shards", &four[..], 2000),
+            ("live layout", &live[..], 300),
+            ("live layout", &live[..], 2000),
+        ] {
             let old = simulate(base, deltas, 1.0);
             let new = simulate(base, deltas, 0.0);
             let mixed = simulate(base, deltas, 0.5);
             println!("== {name}, {deltas} deltas of 0.1-1 MB");
             println!("{}", row("0.1.14 (above 12, to 6)", &old));
-            println!("{}", row(&format!("tiered (above {COMPACT_ABOVE}, to {COMPACT_TO})"), &new));
+            println!(
+                "{}",
+                row(
+                    &format!("tiered (above {COMPACT_ABOVE}, to {COMPACT_TO})"),
+                    &new
+                )
+            );
             println!("{}", row("half the checks by 0.1.14 servers", &mixed));
 
             // 0.1.14 with six shards that are not deltas: a large shard is
@@ -368,14 +424,29 @@ mod tests {
             // of the whole index, when the deltas reach half of the newest
             // large shard, is most of what it rewrites in the short runs)...
             let factor = if deltas >= 2000 { 15 } else { 2 };
-            assert!(new.rewritten * factor < old.rewritten, "{name}/{deltas}: {} vs {}", new.rewritten, old.rewritten);
-            assert!(new.large * 4 < old.large, "{name}/{deltas}: {} vs {}", new.large, old.large);
+            assert!(
+                new.rewritten * factor < old.rewritten,
+                "{name}/{deltas}: {} vs {}",
+                new.rewritten,
+                old.rewritten
+            );
+            assert!(
+                new.large * 4 < old.large,
+                "{name}/{deltas}: {} vs {}",
+                new.large,
+                old.large
+            );
             // ...within the same bound on the shard count (0.1.14: 13)
             assert_eq!(old.max_shards, 13);
             assert!(new.max_shards <= COMPACT_ABOVE + 1, "{}", new.max_shards);
             // a data dir shared with 0.1.14 servers: no worse than 0.1.14
             // alone, and the shard count stays within its bound
-            assert!(mixed.rewritten < old.rewritten, "{name}/{deltas}: {} vs {}", mixed.rewritten, old.rewritten);
+            assert!(
+                mixed.rewritten < old.rewritten,
+                "{name}/{deltas}: {} vs {}",
+                mixed.rewritten,
+                old.rewritten
+            );
             assert!(mixed.max_shards <= 13, "{}", mixed.max_shards);
         }
     }
@@ -393,8 +464,18 @@ mod tests {
         let mut last = old.rewritten;
         for old_share in [0.75, 0.5, 0.25, 0.0] {
             let o = simulate(&live, 2000, old_share);
-            println!("{}", row(&format!("{:.0}% of the checks by 0.1.14", old_share * 100.0), &o));
-            assert!(o.rewritten < last, "fewer 0.1.14 servers, fewer bytes rewritten: {} vs {last}", o.rewritten);
+            println!(
+                "{}",
+                row(
+                    &format!("{:.0}% of the checks by 0.1.14", old_share * 100.0),
+                    &o
+                )
+            );
+            assert!(
+                o.rewritten < last,
+                "fewer 0.1.14 servers, fewer bytes rewritten: {} vs {last}",
+                o.rewritten
+            );
             assert!(o.max_shards <= 13);
             last = o.rewritten;
         }

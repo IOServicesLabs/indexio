@@ -7,7 +7,7 @@
 //! is wrapped in `catch_unwind`: untrusted input must never panic.
 #![forbid(unsafe_code)]
 
-use indexio_types::{CallRec, Lang, SymbolKind, SymbolRec};
+use indexio_types::{CallRec, FileGraph, Lang, SymbolKind, SymbolRec};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use streaming_iterator::StreamingIterator;
@@ -254,7 +254,7 @@ pub fn supported(lang: Lang) -> bool {
 }
 
 /// Newest extraction generation of any language (see [`generation`]).
-pub const GENERATION: u32 = 1;
+pub const GENERATION: u32 = 2;
 
 /// Generation of `extract`'s output for `lang`: bumped (to a new
 /// [`GENERATION`]) when a change to the language's queries changes what an
@@ -263,44 +263,69 @@ pub const GENERATION: u32 = 1;
 ///
 /// 1 (0.1.15): TS/JS type aliases, JSX render sites as calls, callers
 /// named by their module-level `const`.
+/// 2: per-file property graph (`ExtractedArtifact.graph`) for all six code
+/// languages; CAS keys move to `.g2` for every code language.
 pub fn generation(lang: Lang) -> u32 {
     match lang {
-        Lang::TsJs => 1,
-        _ => 0,
+        Lang::Rust | Lang::Python | Lang::Go | Lang::TsJs | Lang::Java | Lang::Cpp => 2,
+        Lang::Unknown | Lang::Text => 0,
     }
 }
 
 /// Extract (symbols, calls) from source content. Never panics on
 /// unparseable input; returns empty vecs for unsupported languages.
 pub fn extract(lang: Lang, content: &[u8]) -> (Vec<SymbolRec>, Vec<CallRec>) {
-    let Some(s) = spec(lang) else {
-        return (Vec::new(), Vec::new());
-    };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_inner(s, lang, content)))
-        .unwrap_or_default()
+    let (symbols, calls, _) = extract_with_graph(lang, content);
+    (symbols, calls)
 }
 
-fn extract_inner(spec: &LangSpec, lang: Lang, content: &[u8]) -> (Vec<SymbolRec>, Vec<CallRec>) {
+/// Extract legacy (symbols, calls) plus the per-file code property graph
+/// from a single tree-sitter parse. Never panics; unsupported languages
+/// yield empty vecs and a default (empty) graph.
+pub fn extract_with_graph(lang: Lang, content: &[u8]) -> (Vec<SymbolRec>, Vec<CallRec>, FileGraph) {
+    let Some(s) = spec(lang) else {
+        return (Vec::new(), Vec::new(), FileGraph::default());
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        extract_all_inner(s, lang, content)
+    }))
+    .unwrap_or_default()
+}
+
+fn extract_all_inner(
+    spec: &LangSpec,
+    lang: Lang,
+    content: &[u8],
+) -> (Vec<SymbolRec>, Vec<CallRec>, FileGraph) {
     let mut parser = Parser::new();
     if parser.set_language(&spec.language).is_err() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), FileGraph::default());
     }
     let Some(tree) = parser.parse(content, None) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), FileGraph::default());
     };
     let root = tree.root_node();
-    let ranged = dedup_symbols(collect_symbols(spec, lang, root, content));
-    let mut symbols: Vec<SymbolRec> = ranged.into_iter().map(|(s, _)| s).collect();
-    let mut calls = collect_calls(spec, root, content);
-    symbols.sort_by_key(|s| s.line);
+    let mut defs = dedup_symbols(collect_symbols(spec, lang, root, content));
+    defs.sort_by_key(|(s, _)| s.line);
+    let symbols: Vec<SymbolRec> = defs.iter().map(|(s, _)| s.clone()).collect();
+    let sites = collect_call_sites(spec, root, content);
+    let mut calls: Vec<CallRec> = sites
+        .iter()
+        .map(|s| CallRec {
+            callee: s.callee.clone(),
+            caller: s.caller.clone(),
+            line: s.call_node.start_position().row as u32 + 1,
+        })
+        .collect();
     calls.sort_by_key(|c| c.line);
-    (symbols, calls)
+    let graph = graph::build_graph(lang, root, content, &defs, &sites);
+    (symbols, calls, graph)
 }
 
 /// Shared dedup for `extract` and `outline` (same symbols, same
 /// lines): drop Go's generic `Type` twin of a Struct/Interface at the same
 /// (name, line), then keep the first (name, kind, line) occurrence.
-fn dedup_symbols(mut symbols: Vec<(SymbolRec, u32)>) -> Vec<(SymbolRec, u32)> {
+fn dedup_symbols<T>(mut symbols: Vec<(SymbolRec, T)>) -> Vec<(SymbolRec, T)> {
     let specific: HashSet<(String, u32)> = symbols
         .iter()
         .filter(|(s, _)| s.kind != SymbolKind::Type)
@@ -407,8 +432,10 @@ pub fn outline(lang: Lang, content: &[u8]) -> Vec<OutlineItem> {
     let Some(s) = spec(lang) else {
         return Vec::new();
     };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outline_inner(s, lang, content)))
-        .unwrap_or_default()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        outline_inner(s, lang, content)
+    }))
+    .unwrap_or_default()
 }
 
 fn outline_inner(spec: &LangSpec, lang: Lang, content: &[u8]) -> Vec<OutlineItem> {
@@ -422,12 +449,12 @@ fn outline_inner(spec: &LangSpec, lang: Lang, content: &[u8]) -> Vec<OutlineItem
     let root = tree.root_node();
     let mut items: Vec<OutlineItem> = dedup_symbols(collect_symbols(spec, lang, root, content))
         .into_iter()
-        .map(|(s, end_line)| OutlineItem {
+        .map(|(s, def_node)| OutlineItem {
             name: s.name,
             kind: s.kind,
             scope: s.scope,
             start_line: s.line,
-            end_line: end_line.max(s.line),
+            end_line: (def_node.end_position().row as u32 + 1).max(s.line),
         })
         .collect();
     items.sort_by(|a, b| {
@@ -451,14 +478,14 @@ pub fn enclosing(items: &[OutlineItem], line: u32) -> Option<&OutlineItem> {
 // Symbol collection
 // ---------------------------------------------------------------------------
 
-/// Definitions with the 1-based last line of their definition node
-/// (`extract` drops it, `outline` keeps it).
-fn collect_symbols(
+/// Definitions paired with their tree-sitter definition node (the end
+/// line for `outline` and the containment/signature source for `graph`).
+fn collect_symbols<'a>(
     spec: &LangSpec,
     lang: Lang,
-    root: Node,
+    root: Node<'a>,
     content: &[u8],
-) -> Vec<(SymbolRec, u32)> {
+) -> Vec<(SymbolRec, Node<'a>)> {
     let mut out = Vec::new();
     let names = spec.defs.capture_names();
     let Some(name_ix) = names.iter().position(|n| *n == "name") else {
@@ -501,9 +528,11 @@ fn collect_symbols(
         // Language-specific filters and kind adjustments.
         match lang {
             Lang::Rust
-                if kind == SymbolKind::Fn && has_ancestor(def_node, &["impl_item", "trait_item"]) => {
-                    kind = SymbolKind::Method;
-                }
+                if kind == SymbolKind::Fn
+                    && has_ancestor(def_node, &["impl_item", "trait_item"]) =>
+            {
+                kind = SymbolKind::Method;
+            }
             Lang::Python => {
                 if kind == SymbolKind::Fn && has_ancestor(def_node, &["class_definition"]) {
                     kind = SymbolKind::Method;
@@ -512,14 +541,12 @@ fn collect_symbols(
                     continue;
                 }
             }
-            Lang::TsJs
-                if kind == SymbolKind::Const && !is_const_decl(content, def_node) => {
-                    continue;
-                }
-            Lang::Java
-                if kind == SymbolKind::Const && !is_static_final(content, def_node) => {
-                    continue;
-                }
+            Lang::TsJs if kind == SymbolKind::Const && !is_const_decl(content, def_node) => {
+                continue;
+            }
+            Lang::Java if kind == SymbolKind::Const && !is_static_final(content, def_node) => {
+                continue;
+            }
             _ => {}
         }
 
@@ -530,14 +557,17 @@ fn collect_symbols(
             let (s, impl_contributed) = scope_of(content, def_node, spec.container_kinds);
             // Rust methods in impl blocks: "Type::method" form (best-effort).
             if lang == Lang::Rust && kind == SymbolKind::Method && impl_contributed {
-                if s.is_empty() { name.clone() } else { format!("{s}::{name}") }
+                if s.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{s}::{name}")
+                }
             } else {
                 s
             }
         };
 
         let pos = name_node.start_position();
-        let end_line = def_node.end_position().row as u32 + 1;
         out.push((
             SymbolRec {
                 name,
@@ -546,7 +576,7 @@ fn collect_symbols(
                 col: pos.column as u32,
                 scope,
             },
-            end_line,
+            def_node,
         ));
     }
     out
@@ -556,7 +586,15 @@ fn collect_symbols(
 // Call collection
 // ---------------------------------------------------------------------------
 
-fn collect_calls(spec: &LangSpec, root: Node, content: &[u8]) -> Vec<CallRec> {
+/// One filtered call site shared by legacy `CallRec` output and graph refs.
+pub(crate) struct CallSite<'a> {
+    call_node: Node<'a>,
+    callee_node: Node<'a>,
+    callee: String,
+    caller: String,
+}
+
+fn collect_call_sites<'a>(spec: &LangSpec, root: Node<'a>, content: &[u8]) -> Vec<CallSite<'a>> {
     let mut out = Vec::new();
     let names = spec.calls.capture_names();
     let (Some(call_ix), Some(callee_ix)) = (
@@ -581,14 +619,17 @@ fn collect_calls(spec: &LangSpec, root: Node, content: &[u8]) -> Vec<CallRec> {
             continue;
         };
         let callee = callee_name(content, callee_node);
-        if callee.is_empty() || (is_jsx_element(call_node) && !is_render_site(call_node, callee_node, &callee)) {
+        if callee.is_empty()
+            || (is_jsx_element(call_node) && !is_render_site(call_node, callee_node, &callee))
+        {
             continue;
         }
         let caller = caller_of(spec, content, call_node);
-        out.push(CallRec {
+        out.push(CallSite {
+            call_node,
+            callee_node,
             callee,
             caller,
-            line: call_node.start_position().row as u32 + 1,
         });
     }
     out
@@ -606,7 +647,13 @@ fn text(content: &[u8], node: Node) -> String {
 /// `a.b.c()` -> "c", `foo::bar::baz()` -> "baz", `foo()` -> "foo".
 fn callee_name(content: &[u8], node: Node) -> String {
     const FIELDS: [&str; 7] = [
-        "field", "property", "attribute", "name", "function", "macro", "type",
+        "field",
+        "property",
+        "attribute",
+        "name",
+        "function",
+        "macro",
+        "type",
     ];
     let mut cur = node;
     'outer: loop {
@@ -681,7 +728,10 @@ fn cpp_fn_name(content: &[u8], node: Node) -> Option<String> {
 
 /// A JSX element opening (`<Board>`, `<Board />`): a render site.
 fn is_jsx_element(node: Node) -> bool {
-    matches!(node.kind(), "jsx_opening_element" | "jsx_self_closing_element")
+    matches!(
+        node.kind(),
+        "jsx_opening_element" | "jsx_self_closing_element"
+    )
 }
 
 /// A JSX element that renders a component: its name (`<ui.Button>` reduced
@@ -749,11 +799,14 @@ fn module_const_name(content: &[u8], func: Node) -> Option<String> {
     let decl = p.parent()?;
     let top = decl.parent()?;
     let top_level = top.kind() == "program"
-        || (top.kind() == "export_statement" && top.parent().is_some_and(|g| g.kind() == "program"));
+        || (top.kind() == "export_statement"
+            && top.parent().is_some_and(|g| g.kind() == "program"));
     if !top_level {
         return None;
     }
-    let name = p.child_by_field_name("name").filter(|n| n.kind() == "identifier")?;
+    let name = p
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "identifier")?;
     Some(text(content, name))
 }
 
@@ -853,6 +906,9 @@ fn go_receiver_type(content: &[u8], node: Node) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub mod chunking;
+pub mod graph;
+
+pub use chunking::{chunks_with_artifact, chunks_with_graph};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -883,7 +939,9 @@ mod tests {
     }
 
     fn has_call(calls: &[CallRec], callee: &str, caller: &str) -> bool {
-        calls.iter().any(|c| c.callee == callee && c.caller == caller)
+        calls
+            .iter()
+            .any(|c| c.callee == callee && c.caller == caller)
     }
 
     #[test]
@@ -902,23 +960,23 @@ mod tests {
     #[test]
     fn rust_symbols_and_calls() {
         let src = concat!(
-            "pub mod util {\n",                                  // 1
-            "    pub const MAX: usize = 10;\n",                  // 2
-            "    pub static NAME: &str = \"x\";\n",              // 3
-            "    pub struct Point { pub x: i32 }\n",             // 4
-            "    pub enum Color { Red }\n",                      // 5
-            "    pub trait Shape { fn area(&self) -> f64; }\n",  // 6
-            "    pub type Id = u64;\n",                          // 7
-            "    pub fn helper() -> i32 { 1 }\n",                // 8
-            "}\n",                                               // 9
-            "pub struct Foo;\n",                                 // 10
-            "impl Foo {\n",                                      // 11
-            "    pub fn new() -> Self { Foo }\n",                // 12
+            "pub mod util {\n",                                              // 1
+            "    pub const MAX: usize = 10;\n",                              // 2
+            "    pub static NAME: &str = \"x\";\n",                          // 3
+            "    pub struct Point { pub x: i32 }\n",                         // 4
+            "    pub enum Color { Red }\n",                                  // 5
+            "    pub trait Shape { fn area(&self) -> f64; }\n",              // 6
+            "    pub type Id = u64;\n",                                      // 7
+            "    pub fn helper() -> i32 { 1 }\n",                            // 8
+            "}\n",                                                           // 9
+            "pub struct Foo;\n",                                             // 10
+            "impl Foo {\n",                                                  // 11
+            "    pub fn new() -> Self { Foo }\n",                            // 12
             "    pub fn run(&self) { util::helper(); println!(\"hi\"); }\n", // 13
-            "}\n",                                               // 14
-            "fn main() {\n",                                     // 15
-            "    let _x = foo::bar::baz();\n",                   // 16
-            "}\n",                                               // 17
+            "}\n",                                                           // 14
+            "fn main() {\n",                                                 // 15
+            "    let _x = foo::bar::baz();\n",                               // 16
+            "}\n",                                                           // 17
         );
         let (syms, calls) = extract(Lang::Rust, src.as_bytes());
 
@@ -928,7 +986,10 @@ mod tests {
         assert_eq!(sym(&syms, "MAX", SymbolKind::Const).unwrap().scope, "util");
         assert_eq!(sym(&syms, "NAME", SymbolKind::Const).unwrap().line, 3);
         assert_eq!(sym(&syms, "Point", SymbolKind::Struct).unwrap().line, 4);
-        assert_eq!(sym(&syms, "Point", SymbolKind::Struct).unwrap().scope, "util");
+        assert_eq!(
+            sym(&syms, "Point", SymbolKind::Struct).unwrap().scope,
+            "util"
+        );
         assert_eq!(sym(&syms, "Color", SymbolKind::Enum).unwrap().line, 5);
         assert_eq!(sym(&syms, "Shape", SymbolKind::Trait).unwrap().line, 6);
         assert_eq!(sym(&syms, "Id", SymbolKind::Type).unwrap().line, 7);
@@ -944,8 +1005,14 @@ mod tests {
 
         // Key call edges.
         assert!(has_call(&calls, "baz", "main"), "baz <- main: {calls:?}");
-        assert!(has_call(&calls, "helper", "run"), "helper <- run: {calls:?}");
-        assert!(has_call(&calls, "println", "run"), "println <- run: {calls:?}");
+        assert!(
+            has_call(&calls, "helper", "run"),
+            "helper <- run: {calls:?}"
+        );
+        assert!(
+            has_call(&calls, "println", "run"),
+            "println <- run: {calls:?}"
+        );
         // Sorted by line.
         assert!(syms.windows(2).all(|w| w[0].line <= w[1].line));
         assert!(calls.windows(2).all(|w| w[0].line <= w[1].line));
@@ -954,27 +1021,30 @@ mod tests {
     #[test]
     fn python_symbols_and_calls() {
         let src = concat!(
-            "import os\n",                      // 1
-            "\n",                               // 2
-            "MAX_RETRIES = 3\n",                // 3
-            "not_a_const = 1\n",                // 4
-            "\n",                               // 5
-            "class Animal:\n",                  // 6
-            "    def speak(self):\n",           // 7
-            "        return self.voice()\n",    // 8
-            "\n",                               // 9
-            "    def voice(self):\n",           // 10
-            "        return \"...\"\n",         // 11
-            "\n",                               // 12
-            "def make_animal(name):\n",         // 13
-            "    a = Animal()\n",               // 14
-            "    return a.speak()\n",           // 15
-            "\n",                               // 16
-            "result = make_animal(\"cat\")\n",  // 17
+            "import os\n",                     // 1
+            "\n",                              // 2
+            "MAX_RETRIES = 3\n",               // 3
+            "not_a_const = 1\n",               // 4
+            "\n",                              // 5
+            "class Animal:\n",                 // 6
+            "    def speak(self):\n",          // 7
+            "        return self.voice()\n",   // 8
+            "\n",                              // 9
+            "    def voice(self):\n",          // 10
+            "        return \"...\"\n",        // 11
+            "\n",                              // 12
+            "def make_animal(name):\n",        // 13
+            "    a = Animal()\n",              // 14
+            "    return a.speak()\n",          // 15
+            "\n",                              // 16
+            "result = make_animal(\"cat\")\n", // 17
         );
         let (syms, calls) = extract(Lang::Python, src.as_bytes());
 
-        assert_eq!(sym(&syms, "MAX_RETRIES", SymbolKind::Const).unwrap().line, 3);
+        assert_eq!(
+            sym(&syms, "MAX_RETRIES", SymbolKind::Const).unwrap().line,
+            3
+        );
         assert!(sym(&syms, "not_a_const", SymbolKind::Const).is_none());
         assert_eq!(sym(&syms, "Animal", SymbolKind::Class).unwrap().line, 6);
         let speak = sym(&syms, "speak", SymbolKind::Method).expect("method speak");
@@ -986,33 +1056,36 @@ mod tests {
         assert!(has_call(&calls, "voice", "speak"), "{calls:?}");
         assert!(has_call(&calls, "Animal", "make_animal"), "{calls:?}");
         assert!(has_call(&calls, "speak", "make_animal"), "{calls:?}");
-        assert!(has_call(&calls, "make_animal", ""), "top-level call: {calls:?}");
+        assert!(
+            has_call(&calls, "make_animal", ""),
+            "top-level call: {calls:?}"
+        );
     }
 
     #[test]
     fn go_symbols_and_calls() {
         let src = concat!(
-            "package main\n",                                       // 1
-            "\n",                                                   // 2
-            "const Version = \"1.0\"\n",                            // 3
-            "\n",                                                   // 4
-            "type Server struct{ port int }\n",                     // 5
-            "type Greeter interface{ Greet() string }\n",           // 6
-            "type Port = int\n",                                    // 7
-            "\n",                                                   // 8
+            "package main\n",                                                    // 1
+            "\n",                                                                // 2
+            "const Version = \"1.0\"\n",                                         // 3
+            "\n",                                                                // 4
+            "type Server struct{ port int }\n",                                  // 5
+            "type Greeter interface{ Greet() string }\n",                        // 6
+            "type Port = int\n",                                                 // 7
+            "\n",                                                                // 8
             "func NewServer(port int) *Server { return &Server{port: port} }\n", // 9
-            "\n",                                                   // 10
-            "func (s *Server) Start() error {\n",                   // 11
-            "\ts.listen()\n",                                       // 12
-            "\treturn nil\n",                                       // 13
-            "}\n",                                                  // 14
-            "\n",                                                   // 15
-            "func (s *Server) listen() {}\n",                       // 16
-            "\n",                                                   // 17
-            "func main() {\n",                                      // 18
-            "\ts := NewServer(8080)\n",                             // 19
-            "\ts.Start()\n",                                        // 20
-            "}\n",                                                  // 21
+            "\n",                                                                // 10
+            "func (s *Server) Start() error {\n",                                // 11
+            "\ts.listen()\n",                                                    // 12
+            "\treturn nil\n",                                                    // 13
+            "}\n",                                                               // 14
+            "\n",                                                                // 15
+            "func (s *Server) listen() {}\n",                                    // 16
+            "\n",                                                                // 17
+            "func main() {\n",                                                   // 18
+            "\ts := NewServer(8080)\n",                                          // 19
+            "\ts.Start()\n",                                                     // 20
+            "}\n",                                                               // 21
         );
         let (syms, calls) = extract(Lang::Go, src.as_bytes());
 
@@ -1020,7 +1093,10 @@ mod tests {
         assert_eq!(sym(&syms, "Server", SymbolKind::Struct).unwrap().line, 5);
         // struct/interface must not also show up as Type.
         assert!(sym(&syms, "Server", SymbolKind::Type).is_none());
-        assert_eq!(sym(&syms, "Greeter", SymbolKind::Interface).unwrap().line, 6);
+        assert_eq!(
+            sym(&syms, "Greeter", SymbolKind::Interface).unwrap().line,
+            6
+        );
         assert_eq!(sym(&syms, "Port", SymbolKind::Type).unwrap().line, 7);
         assert_eq!(sym(&syms, "NewServer", SymbolKind::Fn).unwrap().line, 9);
         let start = sym(&syms, "Start", SymbolKind::Method).expect("method Start");
@@ -1036,41 +1112,53 @@ mod tests {
     #[test]
     fn tsjs_symbols_and_calls() {
         let src = concat!(
-            "const LIMIT = 100;\n",                                 // 1
-            "export const NAME = \"svc\";\n",                       // 2
-            "let counter = 0;\n",                                   // 3
-            "\n",                                                   // 4
-            "enum Level { Info, Warn }\n",                          // 5
-            "\n",                                                   // 6
-            "interface Logger { log(msg: string): void; }\n",       // 7
-            "\n",                                                   // 8
-            "class ConsoleLogger implements Logger {\n",            // 9
-            "  log(msg: string): void { console.log(msg); }\n",     // 10
-            "}\n",                                                  // 11
-            "\n",                                                   // 12
-            "function makeLogger(): Logger {\n",                    // 13
-            "  return new ConsoleLogger();\n",                      // 14
-            "}\n",                                                  // 15
-            "\n",                                                   // 16
-            "const l = makeLogger();\n",                            // 17
-            "l.log(\"hello\");\n",                                  // 18
+            "const LIMIT = 100;\n",                             // 1
+            "export const NAME = \"svc\";\n",                   // 2
+            "let counter = 0;\n",                               // 3
+            "\n",                                               // 4
+            "enum Level { Info, Warn }\n",                      // 5
+            "\n",                                               // 6
+            "interface Logger { log(msg: string): void; }\n",   // 7
+            "\n",                                               // 8
+            "class ConsoleLogger implements Logger {\n",        // 9
+            "  log(msg: string): void { console.log(msg); }\n", // 10
+            "}\n",                                              // 11
+            "\n",                                               // 12
+            "function makeLogger(): Logger {\n",                // 13
+            "  return new ConsoleLogger();\n",                  // 14
+            "}\n",                                              // 15
+            "\n",                                               // 16
+            "const l = makeLogger();\n",                        // 17
+            "l.log(\"hello\");\n",                              // 18
         );
         let (syms, calls) = extract(Lang::TsJs, src.as_bytes());
 
         assert_eq!(sym(&syms, "LIMIT", SymbolKind::Const).unwrap().line, 1);
         assert_eq!(sym(&syms, "NAME", SymbolKind::Const).unwrap().line, 2);
-        assert!(sym(&syms, "counter", SymbolKind::Const).is_none(), "let is not const");
+        assert!(
+            sym(&syms, "counter", SymbolKind::Const).is_none(),
+            "let is not const"
+        );
         assert_eq!(sym(&syms, "Level", SymbolKind::Enum).unwrap().line, 5);
         assert_eq!(sym(&syms, "Logger", SymbolKind::Interface).unwrap().line, 7);
-        assert_eq!(sym(&syms, "ConsoleLogger", SymbolKind::Class).unwrap().line, 9);
+        assert_eq!(
+            sym(&syms, "ConsoleLogger", SymbolKind::Class).unwrap().line,
+            9
+        );
         let log = sym(&syms, "log", SymbolKind::Method).expect("method log");
         assert_eq!((log.line, log.scope.as_str()), (10, "ConsoleLogger"));
         assert_eq!(sym(&syms, "makeLogger", SymbolKind::Fn).unwrap().line, 13);
         // module-level `const l` is also a Const per contract.
         assert_eq!(sym(&syms, "l", SymbolKind::Const).unwrap().line, 17);
 
-        assert!(has_call(&calls, "log", "log"), "console.log in log(): {calls:?}");
-        assert!(has_call(&calls, "ConsoleLogger", "makeLogger"), "new: {calls:?}");
+        assert!(
+            has_call(&calls, "log", "log"),
+            "console.log in log(): {calls:?}"
+        );
+        assert!(
+            has_call(&calls, "ConsoleLogger", "makeLogger"),
+            "new: {calls:?}"
+        );
         assert!(has_call(&calls, "makeLogger", ""), "{calls:?}");
         assert!(has_call(&calls, "log", ""), "{calls:?}");
     }
@@ -1097,30 +1185,32 @@ mod tests {
         assert!(!syms.iter().any(|s| s.name == "T"), "{syms:?}");
         // outline carries the alias with its range
         let o = outline(Lang::TsJs, src.as_bytes());
-        assert!(o.iter().any(|i| i.name == "Status" && i.kind == SymbolKind::Type && i.start_line == 1));
+        assert!(o
+            .iter()
+            .any(|i| i.name == "Status" && i.kind == SymbolKind::Type && i.start_line == 1));
     }
 
     #[test]
     fn jsx_render_sites_are_calls() {
         let src = concat!(
-            "import * as ui from './ui';\n",                                       // 1
-            "export default function Page() {\n",                                  // 2
-            "  return (\n",                                                        // 3
-            "    <AppShell title=\"x\">\n",                                        // 4
-            "      <div className=\"row\">\n",                                     // 5
-            "        <Board items={[]} />\n",                                      // 6
-            "        <ui.Button onClick={() => save()}>ok</ui.Button>\n",          // 7
-            "        <motion.div />\n",                                            // 8
-            "      </div>\n",                                                      // 9
-            "    </AppShell>\n",                                                   // 10
-            "  );\n",                                                              // 11
-            "}\n",                                                                 // 12
+            "import * as ui from './ui';\n",                              // 1
+            "export default function Page() {\n",                         // 2
+            "  return (\n",                                               // 3
+            "    <AppShell title=\"x\">\n",                               // 4
+            "      <div className=\"row\">\n",                            // 5
+            "        <Board items={[]} />\n",                             // 6
+            "        <ui.Button onClick={() => save()}>ok</ui.Button>\n", // 7
+            "        <motion.div />\n",                                   // 8
+            "      </div>\n",                                             // 9
+            "    </AppShell>\n",                                          // 10
+            "  );\n",                                                     // 11
+            "}\n",                                                        // 12
             "export const Card = ({ t }: { t: string }) => <Badge>{t}</Badge>;\n", // 13
-            "const Row = memo(function Row() { return <Cell />; });\n",            // 14
-            "function outer() {\n",                                                // 15
-            "  const inner = () => <Leaf />;\n",                                   // 16
-            "}\n",                                                                 // 17
-            "<Top />;\n",                                                          // 18
+            "const Row = memo(function Row() { return <Cell />; });\n",   // 14
+            "function outer() {\n",                                       // 15
+            "  const inner = () => <Leaf />;\n",                          // 16
+            "}\n",                                                        // 17
+            "<Top />;\n",                                                 // 18
         );
         let (syms, calls) = extract(Lang::TsJs, src.as_bytes());
         assert!(has_call(&calls, "AppShell", "Page"), "{calls:?}");
@@ -1200,41 +1290,47 @@ mod tests {
     #[test]
     fn java_symbols_and_calls() {
         let src = concat!(
-            "public class App {\n",                                 // 1
-            "    private static final int MAX_CONN = 10;\n",        // 2
-            "    private int count;\n",                             // 3
-            "\n",                                                   // 4
-            "    public App() { this.count = 0; }\n",               // 5
-            "\n",                                                   // 6
-            "    public static void main(String[] args) {\n",       // 7
-            "        App app = new App();\n",                       // 8
-            "        app.run();\n",                                 // 9
-            "    }\n",                                              // 10
-            "\n",                                                   // 11
-            "    public void run() {\n",                            // 12
-            "        Helper.assist(count);\n",                      // 13
-            "    }\n",                                              // 14
-            "}\n",                                                  // 15
-            "\n",                                                   // 16
-            "interface Service { void serve(); }\n",                // 17
-            "\n",                                                   // 18
-            "enum State { ON, OFF }\n",                             // 19
-            "\n",                                                   // 20
-            "class Helper {\n",                                     // 21
+            "public class App {\n",                                       // 1
+            "    private static final int MAX_CONN = 10;\n",              // 2
+            "    private int count;\n",                                   // 3
+            "\n",                                                         // 4
+            "    public App() { this.count = 0; }\n",                     // 5
+            "\n",                                                         // 6
+            "    public static void main(String[] args) {\n",             // 7
+            "        App app = new App();\n",                             // 8
+            "        app.run();\n",                                       // 9
+            "    }\n",                                                    // 10
+            "\n",                                                         // 11
+            "    public void run() {\n",                                  // 12
+            "        Helper.assist(count);\n",                            // 13
+            "    }\n",                                                    // 14
+            "}\n",                                                        // 15
+            "\n",                                                         // 16
+            "interface Service { void serve(); }\n",                      // 17
+            "\n",                                                         // 18
+            "enum State { ON, OFF }\n",                                   // 19
+            "\n",                                                         // 20
+            "class Helper {\n",                                           // 21
             "    static void assist(int n) { System.out.println(n); }\n", // 22
-            "}\n",                                                  // 23
+            "}\n",                                                        // 23
         );
         let (syms, calls) = extract(Lang::Java, src.as_bytes());
 
         assert_eq!(sym(&syms, "App", SymbolKind::Class).unwrap().line, 1);
         assert_eq!(sym(&syms, "MAX_CONN", SymbolKind::Const).unwrap().line, 2);
-        assert!(sym(&syms, "count", SymbolKind::Const).is_none(), "not static final");
+        assert!(
+            sym(&syms, "count", SymbolKind::Const).is_none(),
+            "not static final"
+        );
         let ctor = sym(&syms, "App", SymbolKind::Method).expect("constructor");
         assert_eq!((ctor.line, ctor.scope.as_str()), (5, "App"));
         let main = sym(&syms, "main", SymbolKind::Method).expect("main");
         assert_eq!((main.line, main.scope.as_str()), (7, "App"));
         assert_eq!(sym(&syms, "run", SymbolKind::Method).unwrap().line, 12);
-        assert_eq!(sym(&syms, "Service", SymbolKind::Interface).unwrap().line, 17);
+        assert_eq!(
+            sym(&syms, "Service", SymbolKind::Interface).unwrap().line,
+            17
+        );
         assert_eq!(sym(&syms, "State", SymbolKind::Enum).unwrap().line, 19);
         assert_eq!(sym(&syms, "Helper", SymbolKind::Class).unwrap().line, 21);
         assert_eq!(sym(&syms, "assist", SymbolKind::Method).unwrap().line, 22);
@@ -1248,34 +1344,34 @@ mod tests {
     #[test]
     fn cpp_symbols_and_calls() {
         let src = concat!(
-            "#include <cstdio>\n",                          // 1
-            "\n",                                           // 2
-            "namespace util {\n",                           // 3
-            "\n",                                           // 4
-            "struct Point {\n",                             // 5
-            "    int x;\n",                                 // 6
-            "    int y;\n",                                 // 7
-            "};\n",                                         // 8
-            "\n",                                           // 9
-            "enum class Color { Red, Green };\n",           // 10
-            "\n",                                           // 11
-            "int add(int a, int b) { return a + b; }\n",    // 12
-            "\n",                                           // 13
-            "} // namespace util\n",                        // 14
-            "\n",                                           // 15
-            "class Greeter {\n",                            // 16
-            "public:\n",                                    // 17
-            "    void greet() { printf(\"hi\"); }\n",       // 18
-            "};\n",                                         // 19
-            "\n",                                           // 20
+            "#include <cstdio>\n",                                      // 1
+            "\n",                                                       // 2
+            "namespace util {\n",                                       // 3
+            "\n",                                                       // 4
+            "struct Point {\n",                                         // 5
+            "    int x;\n",                                             // 6
+            "    int y;\n",                                             // 7
+            "};\n",                                                     // 8
+            "\n",                                                       // 9
+            "enum class Color { Red, Green };\n",                       // 10
+            "\n",                                                       // 11
+            "int add(int a, int b) { return a + b; }\n",                // 12
+            "\n",                                                       // 13
+            "} // namespace util\n",                                    // 14
+            "\n",                                                       // 15
+            "class Greeter {\n",                                        // 16
+            "public:\n",                                                // 17
+            "    void greet() { printf(\"hi\"); }\n",                   // 18
+            "};\n",                                                     // 19
+            "\n",                                                       // 20
             "static int global_helper() { return util::add(1, 2); }\n", // 21
-            "\n",                                           // 22
-            "int main() {\n",                               // 23
-            "    Greeter g;\n",                             // 24
-            "    g.greet();\n",                             // 25
-            "    int v = global_helper();\n",               // 26
-            "    return v;\n",                              // 27
-            "}\n",                                          // 28
+            "\n",                                                       // 22
+            "int main() {\n",                                           // 23
+            "    Greeter g;\n",                                         // 24
+            "    g.greet();\n",                                         // 25
+            "    int v = global_helper();\n",                           // 26
+            "    return v;\n",                                          // 27
+            "}\n",                                                      // 28
         );
         let (syms, calls) = extract(Lang::Cpp, src.as_bytes());
 
@@ -1286,8 +1382,14 @@ mod tests {
         let add = sym(&syms, "add", SymbolKind::Fn).expect("fn add");
         assert_eq!((add.line, add.scope.as_str()), (12, "util"));
         assert_eq!(sym(&syms, "Greeter", SymbolKind::Class).unwrap().line, 16);
-        assert!(sym(&syms, "greet", SymbolKind::Fn).is_some(), "inline method: {syms:?}");
-        assert_eq!(sym(&syms, "global_helper", SymbolKind::Fn).unwrap().line, 21);
+        assert!(
+            sym(&syms, "greet", SymbolKind::Fn).is_some(),
+            "inline method: {syms:?}"
+        );
+        assert_eq!(
+            sym(&syms, "global_helper", SymbolKind::Fn).unwrap().line,
+            21
+        );
         assert_eq!(sym(&syms, "main", SymbolKind::Fn).unwrap().line, 23);
 
         assert!(has_call(&calls, "printf", "greet"), "{calls:?}");
@@ -1298,7 +1400,14 @@ mod tests {
 
     #[test]
     fn empty_files_no_panic() {
-        for lang in [Lang::Rust, Lang::Python, Lang::Go, Lang::TsJs, Lang::Java, Lang::Cpp] {
+        for lang in [
+            Lang::Rust,
+            Lang::Python,
+            Lang::Go,
+            Lang::TsJs,
+            Lang::Java,
+            Lang::Cpp,
+        ] {
             let (syms, calls) = extract(lang, b"");
             assert!(syms.is_empty(), "{lang:?} empty file");
             assert!(calls.is_empty(), "{lang:?} empty file");

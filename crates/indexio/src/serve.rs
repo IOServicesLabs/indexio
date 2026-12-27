@@ -1542,6 +1542,7 @@ mod tests {
                 calls: vec![],
                 raw_len: content.len() as u32,
                 lang: Lang::Rust,
+                graph: Default::default(),
             };
             let meta = DocMeta {
                 blob: BlobId::from_content(content.as_bytes()),
@@ -1586,6 +1587,7 @@ mod tests {
                 calls,
                 raw_len: content.len() as u32,
                 lang: Lang::Rust,
+                graph: Default::default(),
             };
             let meta = DocMeta {
                 blob: BlobId::from_content(content.as_bytes()),
@@ -1911,6 +1913,8 @@ mod tests {
         }
         std::fs::write(src.join("src/lib.rs"), "pub fn shared_entry() { helper_v1(); }\nfn helper_v1() {}\n").unwrap();
         std::fs::write(src.join("src/old.rs"), "pub fn retired_function() {}\n").unwrap();
+        std::fs::write(src.join("src/routes.py"), "@app.get('/base-http-route')\ndef r(): pass\n").unwrap();
+        std::fs::write(src.join("src/old_route.py"), "@app.get('/deleted-overlay-route')\ndef d(): pass\n").unwrap();
         git(&src, &["add", "-A"]);
         git(&src, &["commit", "-q", "-m", "init"]);
         let base = git(&src, &["rev-parse", "HEAD"]);
@@ -1923,6 +1927,7 @@ mod tests {
         let secret = src_td.path().join("secret");
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(secret.join("keys.py"), "def classified_routine():\n    pass\n").unwrap();
+        std::fs::write(secret.join("http_secret.py"), "@app.get('/acl-hidden-http-route')\ndef h(): pass\n").unwrap();
         let data = tempfile::tempdir().unwrap();
         let cas = indexio_ingest::Cas::open(&data.path().join("cas")).unwrap();
         indexio_ingest::index_repo(&src, "app", data.path(), &cas).unwrap();
@@ -2081,6 +2086,78 @@ mod tests {
         // a token without a mapped user cannot upload
         let (status, _) = post_patch("tok-app", "app", &base, &patch);
         assert_eq!(status, 400);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_graph_http_uses_request_acl_and_overlay_views() {
+        let (_src, data, dev, base) = team_fixture();
+        let acl: HashMap<String, Vec<String>> = [
+            ("tok-sg-alice".to_string(), vec!["app".to_string()]),
+            ("tok-sg-bob".to_string(), vec!["app".to_string()]),
+        ]
+        .into();
+        let users: HashMap<String, String> = [
+            ("tok-sg-alice".to_string(), "alice".to_string()),
+            ("tok-sg-bob".to_string(), "bob".to_string()),
+        ]
+        .into();
+        let (_data, port) = start_server_users(AuthConfig::Acl(Arc::new(acl)), users, data).await;
+
+        std::fs::write(dev.join("src/routes.py"), "@app.get('/alice-http-route')
+def r(): pass
+").unwrap();
+        std::fs::remove_file(dev.join("src/old_route.py")).unwrap();
+        let auth = "Bearer tok-sg-alice";
+        let (status, out) = http_raw(
+            port,
+            "POST",
+            "/team/worktree",
+            &[("Authorization", auth), ("X-Indexio-Repo", "app"), ("X-Indexio-Base", &base)],
+            &hook_patch(&dev, &base),
+        );
+        assert_eq!(status, 200, "{out}");
+
+        let alice_text = mcp_call(
+            port,
+            "tok-sg-alice",
+            "service_graph",
+            json!({ "op": "lookup_routes", "format": "json", "limit": 200 }),
+        );
+        let alice: Value = serde_json::from_str(&alice_text).unwrap();
+        assert_eq!(alice["meta"]["precision"], "heuristic");
+        let items = alice["result"]["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["fact"]["path"] == "/alice-http-route"), "{alice}");
+        assert!(!items.iter().any(|i| i["fact"]["path"] == "/base-http-route"), "{alice}");
+        assert!(!items.iter().any(|i| i["fact"]["meta"]["location"]["repo"] == "secret"), "{alice}");
+        assert!(!alice_text.contains("acl-hidden-http-route"), "{alice}");
+
+        let explicit_secret = mcp_call(
+            port,
+            "tok-sg-alice",
+            "service_graph",
+            json!({ "op": "lookup_routes", "repo": "secret", "format": "json" }),
+        );
+        let es: Value = serde_json::from_str(&explicit_secret).unwrap();
+        assert_eq!(es["result"]["items"].as_array().unwrap().len(), 0);
+
+        let bob_text = mcp_call(
+            port,
+            "tok-sg-bob",
+            "service_graph",
+            json!({ "op": "lookup_routes", "format": "text", "limit": 200 }),
+        );
+        assert!(bob_text.contains("service_graph op=lookup_routes") && bob_text.contains("/base-http-route"), "{bob_text}");
+        assert!(!bob_text.contains("/alice-http-route"), "{bob_text}");
+        assert!(!bob_text.contains("acl-hidden-http-route"), "{bob_text}");
+
+        let list = http_raw(
+            port,
+            "POST",
+            "/mcp",
+            &[("Authorization", "Bearer tok-sg-bob"), ("Content-Type", "application/json")],
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+        ).1;
+        assert!(list.contains("service_graph") && !list.contains("refresh_index"), "{list}");
     }
 
     // -----------------------------------------------------------------------

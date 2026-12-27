@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "description": "Indexed code search, symbol navigation, call-graph traversal, and change impact analysis for local repositories, powered by the Indexio index.",
+  "displayName": "Indexio Code Intelligence",
+  "name": "indexio",
+  "version": "0.2.0"
+}

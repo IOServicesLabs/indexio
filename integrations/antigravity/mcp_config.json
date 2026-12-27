@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "indexio": {
+      "args": [
+        "mcp"
+      ],
+      "command": "indexio"
+    }
+  }
+}

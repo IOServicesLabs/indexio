@@ -19,8 +19,18 @@
 //! reads a quarter of the bytes, and the score is `scale * dot(q, row_i8)`.
 //! The quantisation round-trips exactly through a compaction (the maximum
 //! component maps to 127, every other one to the same integer again). v2
-//! files stay readable; `create_with_options` (the HNSW full build) still
-//! writes v2 because the graph walks f32 rows.
+//! files stay readable; `create_with_options` (the legacy f32 HNSW full
+//! build) still writes v2 and its `CIHNSW1` graph.
+//!
+//! v3 segments at or above the HNSW threshold (`IndexOptions`, default
+//! 1,000,000 rows or `INDEXIO_HNSW_THRESHOLD`) carry a per-segment
+//! `<segment stem>.cihnsw` sidecar in `CIHNSW2` format: one HNSW graph built
+//! with concurrent shared-graph parallel insertion and walked over the mapped int8
+//! rows (`scale * dot(q, i8)`),
+//! then rescored exactly. Sidecars are bound to the segment's byte length
+//! and mtime and are optional on open: missing, stale or corrupt sidecars
+//! fall back to the flat binary-code prescan. Tombstoned rows are filtered
+//! from ANN candidates; repo-filtered search keeps the exact repo-run prescan.
 //!
 //! Opening a v2 or v3 file memory-maps it: the vector block is never
 //! copied and the row metadata is read where it lies (`rowmeta`: one walk
@@ -52,7 +62,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bm25::Bytes;
 use crate::embed::dot;
-use crate::hnsw::{Hnsw, HnswOptions};
+use crate::hnsw::{Hnsw, HnswOptions, QuantHnsw};
 use crate::rowmeta::{BlockError, MetaStore};
 use crate::spool::Spool;
 
@@ -78,14 +88,26 @@ fn quantize_into(v: &[f32], q: &mut Vec<u8>) -> f32 {
     scale
 }
 
-/// `scale * dot(q, row)` for an int8 row.
+/// `scale * dot(q, row)` for an int8 row. Four independent accumulators
+/// break the serial FP-add latency chain (fixed order, so deterministic).
 fn dot_i8(q: &[f32], row: &[i8], scale: f32) -> f32 {
     debug_assert_eq!(q.len(), row.len());
-    let mut acc = 0f32;
-    for (a, &b) in q.iter().zip(row) {
-        acc += a * b as f32;
+    let n = q.len().min(row.len());
+    let mut acc = [0.0f32; 4];
+    let mut i = 0usize;
+    while i + 4 <= n {
+        acc[0] += q[i] * row[i] as f32;
+        acc[1] += q[i + 1] * row[i + 1] as f32;
+        acc[2] += q[i + 2] * row[i + 2] as f32;
+        acc[3] += q[i + 3] * row[i + 3] as f32;
+        i += 4;
     }
-    acc * scale
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    while i < n {
+        sum += q[i] * row[i] as f32;
+        i += 1;
+    }
+    sum * scale
 }
 
 /// Environment override for the HNSW build threshold (rows).
@@ -96,9 +118,9 @@ pub const HNSW_THRESHOLD_ENV: &str = "INDEXIO_HNSW_THRESHOLD";
 pub struct IndexOptions {
     /// Build + save an HNSW `.cihnsw` sidecar when the row count is at or
     /// above this threshold. Default: `HnswOptions::default().threshold`
-    /// (1,000,000 rows), overridable with `INDEXIO_HNSW_THRESHOLD`. The flat
-    /// binary-code prescan answers a 200k-row index in tens of ms, while
-    /// the (single-threaded) graph build costs minutes at that size.
+    /// (1,000,000 rows), overridable with `INDEXIO_HNSW_THRESHOLD`.
+    /// Int8 segment sidecars build with concurrent parallel insertion over the mapped
+    /// int8 rows; the legacy f32 `create_with_options` graph builds serially.
     pub hnsw_threshold: usize,
 }
 
@@ -361,8 +383,20 @@ pub struct VecIndex {
     /// n_rows * dim f32 (row-major) and n_rows * ceil(dim/8) codes.
     store: Storage,
     tombstones: BTreeSet<u32>,
-    /// HNSW ANN graph; `None` below threshold / when absent.
+    /// Legacy f32 HNSW ANN graph; `None` below threshold / when absent.
     hnsw: Option<Hnsw>,
+    /// Per-segment int8 HNSW graph over mapped quantized rows.
+    pub(crate) quant_hnsw: Option<QuantHnsw>,
+    /// `(len, mtime_ns)` read from the exact `File` handle this segment was
+    /// mmap'd from (before mapping); never re-stat'ed from `path` to identify
+    /// the mapping. `None` for non-mapped / non-v3-owned stores.
+    file_handle_stamp: Option<(u64, u64)>,
+    /// Lazily built flat table of `[start, end, run_start_row]` records sorted
+    /// by `(repo_name, start)`: one allocation at first repo lookup, and each
+    /// repo's runs are a contiguous borrowed slice found by binary search.
+    repo_ranges_cache: std::sync::OnceLock<Vec<[u32; 3]>>,
+    #[cfg(test)]
+    pub(crate) ann_queries: std::sync::atomic::AtomicUsize,
 }
 
 /// The row metadata of a mapped segment: read in place from
@@ -422,6 +456,18 @@ impl VecIndex {
         }
     }
 
+    /// Cosine-like distance `1 - x_a . x_b` between two dequantized int8 rows.
+    fn quant_pair_dist(&self, a: u32, b: u32) -> f32 {
+        let Storage::Quant(m) = &self.store else { return 0.0 };
+        let (a, b) = (a as usize, b as usize);
+        let (ra, rb) = (m.row(a), m.row(b));
+        let mut acc = 0i32;
+        for (&x, &y) in ra.iter().zip(rb.iter()) {
+            acc += i32::from(x) * i32::from(y);
+        }
+        1.0 - acc as f32 * m.scales()[a] * m.scales()[b]
+    }
+
     /// Full build: writes `<dir>/<model_id>.civec` atomically (tmp+rename).
     /// Delegates to [`VecIndex::create_with_options`] with default options.
     pub fn create(
@@ -435,7 +481,7 @@ impl VecIndex {
 
     /// Full build with options. When
     /// `rows.len() >= opts.hnsw_threshold`, also builds a deterministic HNSW
-    /// graph and saves `<dir>/<model_id>.cihnsw` alongside the `.civec`;
+    /// graph and saves `<dir>/<model_id>.cihnsw` alongside the v2 `.civec`;
     /// otherwise any stale `.cihnsw` is removed so a shrunken rebuild never
     /// picks up an outdated graph.
     pub fn create_with_options(
@@ -472,6 +518,11 @@ impl VecIndex {
             store: Storage::Owned { vectors, codes },
             tombstones: BTreeSet::new(),
             hnsw: None,
+            quant_hnsw: None,
+            file_handle_stamp: None,
+            repo_ranges_cache: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            ann_queries: std::sync::atomic::AtomicUsize::new(0),
         };
         idx.write_file()?;
 
@@ -500,30 +551,33 @@ impl VecIndex {
         }
         let mut idx = Self::open_file(path)?;
         // Load the HNSW sidecar if present. It is rebuildable,
-        // so a corrupt or stale (row-count mismatch) graph is ignored with a
-        // warning rather than failing the open — search falls back to the
-        // flat BQ path.
-        let hpath = Self::hnsw_path(dir, model_id);
-        idx.hnsw = if hpath.exists() {
-            match Hnsw::load(&hpath) {
-                Ok(h) if h.n_nodes() == idx.raw_len() => Some(h),
-                Ok(h) => {
-                    tracing::warn!(
-                        "{}: stale .cihnsw ({} nodes, {} rows) — ignoring",
-                        hpath.display(),
-                        h.n_nodes(),
-                        idx.raw_len()
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!("{}: unreadable .cihnsw ({e:#}) — ignoring", hpath.display());
-                    None
-                }
-            }
+        // so a corrupt or stale graph is ignored with a warning rather
+        // than failing the open — search falls back to the flat BQ path.
+        if matches!(idx.store, Storage::Quant(_)) {
+            idx.load_quant_hnsw_sidecar();
         } else {
-            None
-        };
+            let hpath = Self::hnsw_path(dir, model_id);
+            idx.hnsw = if hpath.exists() {
+                match Hnsw::load(&hpath) {
+                    Ok(h) if h.n_nodes() == idx.raw_len() => Some(h),
+                    Ok(h) => {
+                        tracing::warn!(
+                            "{}: stale .cihnsw ({} nodes, {} rows) — ignoring",
+                            hpath.display(),
+                            h.n_nodes(),
+                            idx.raw_len()
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!("{}: unreadable .cihnsw ({e:#}) — ignoring", hpath.display());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+        }
         Ok(Some(idx))
     }
 
@@ -588,11 +642,17 @@ impl VecIndex {
             store: Storage::Mapped(mapped),
             tombstones,
             hnsw: None,
+            quant_hnsw: None,
+            file_handle_stamp: None,
+            repo_ranges_cache: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            ann_queries: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     /// v3: header | metas | pad | scales f32 | rows i8 | codes | tombs.
     fn open_v3(path: PathBuf, file: fs::File) -> anyhow::Result<Self> {
+        let handle_stamp = file_sidecar_stamp(&file)?;
         let header_len = 8 + 4 + 4 + 4 + 8;
         let mut head = vec![0u8; header_len];
         {
@@ -623,17 +683,87 @@ impl VecIndex {
         let mut tombstones: BTreeSet<u32> = tombs.into_iter().collect();
         ensure!(tombstones.len() == n_deleted, "n_deleted header != tombstone count");
         tombstones.extend(read_tomb_side(&path));
-        Ok(VecIndex { path, dim, metas, store: Storage::Quant(mapped), tombstones, hnsw: None })
+        ensure!(file_sidecar_stamp(&file)? == handle_stamp, "{}: segment file changed while mapping", path.display());
+        Ok(VecIndex {
+            path,
+            dim,
+            metas,
+            store: Storage::Quant(mapped),
+            tombstones,
+            hnsw: None,
+            quant_hnsw: None,
+            file_handle_stamp: Some(handle_stamp),
+            repo_ranges_cache: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            ann_queries: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
-    /// Open one segment file by path (no HNSW sidecar lookup).
+    /// Open one segment file by path; v3 segments also load their HNSW sidecar
+    /// when present and matching the segment file.
     pub fn open_segment(path: &Path) -> anyhow::Result<Self> {
-        Self::open_file(path.to_path_buf())
+        let mut idx = Self::open_file(path.to_path_buf())?;
+        idx.load_quant_hnsw_sidecar();
+        Ok(idx)
     }
 
-    /// Write one flat segment file at `path` (tmp+rename; no HNSW): every
-    /// row through a [`SegmentWriter`]. For callers that hold their rows
-    /// anyway (tests, small segments); the pipeline feeds the writer itself.
+    fn load_quant_hnsw_sidecar(&mut self) {
+        self.load_quant_hnsw_sidecar_hooked(&|| {});
+    }
+
+    fn load_quant_hnsw_sidecar_hooked(&mut self, before_sidecar_read: &dyn Fn()) {
+        self.quant_hnsw = None;
+        if !matches!(self.store, Storage::Quant(_)) {
+            return;
+        }
+        // Expected stamp comes from the opened File handle that was mmap'd,
+        // never from a fresh stat of `path` (which could name a newer file).
+        let Some(stamp) = self.file_handle_stamp else { return };
+        let hpath = segment_hnsw_path(&self.path);
+        if !hpath.exists() {
+            return;
+        }
+        match segment_sidecar_stamp(&self.path) {
+            Ok(cur) if cur == stamp => {}
+            Ok(_) => {
+                tracing::warn!("{}: segment replaced since mapping — ignoring .cihnsw", self.path.display());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("{}: cannot stat segment for .cihnsw ({e:#}) — ignoring sidecar", self.path.display());
+                return;
+            }
+        }
+        before_sidecar_read();
+        match QuantHnsw::load(&hpath, stamp, self.raw_len(), self.dim) {
+            Ok(h) if h.n_nodes() == self.raw_len() => {
+                // Revalidate path identity after reading the sidecar and before
+                // publishing the graph: a swap during load must not pair this
+                // mapping with another segment's (or a swapped path's) graph.
+                if segment_sidecar_stamp(&self.path).ok() == Some(stamp) {
+                    self.quant_hnsw = Some(h);
+                } else {
+                    tracing::warn!("{}: segment changed during .cihnsw load — ignoring sidecar", self.path.display());
+                }
+            }
+            Ok(h) => {
+                tracing::warn!(
+                    "{}: stale .cihnsw ({} nodes, {} rows) — ignoring",
+                    hpath.display(),
+                    h.n_nodes(),
+                    self.raw_len()
+                );
+            }
+            Err(e) => {
+                tracing::warn!("{}: unreadable .cihnsw ({e:#}) — ignoring", hpath.display());
+            }
+        }
+    }
+
+    /// Write one segment file at `path` (tmp+rename): every row through a
+    /// [`SegmentWriter`]. v3 segments at or above the HNSW threshold also get
+    /// an HNSW sidecar. For callers that hold their rows anyway (tests, small
+    /// segments); the pipeline feeds the writer itself.
     pub fn create_segment(
         path: &Path,
         dim: usize,
@@ -700,6 +830,11 @@ impl VecIndex {
             store: Storage::Owned { vectors, codes },
             tombstones,
             hnsw: None,
+            quant_hnsw: None,
+            file_handle_stamp: None,
+            repo_ranges_cache: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            ann_queries: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -757,7 +892,7 @@ impl VecIndex {
     /// [`search`](Self::search) that also skips the rows in `dead` — the
     /// tombstones a [`VecSet`] keeps outside the shared segment.
     pub fn search_excluding(&self, q: &[f32], k: usize, dead: &BTreeSet<u32>) -> Vec<(u32, f32)> {
-        self.search_where(q, k, dead, &|_| true)
+        self.search_impl(q, k, dead, None)
     }
 
     /// Runs of consecutive rows of one repo, in row order: `(repo, rows)`.
@@ -774,30 +909,47 @@ impl VecIndex {
         self.metas.file_runs(rows).map(|run| (self.metas.row(run.start), run))
     }
 
-    /// Rows of `repo` as runs; `None` when the repo has no rows here.
-    fn repo_ranges(&self, repo: &str) -> Option<Vec<(u32, u32)>> {
-        let v: Vec<(u32, u32)> = self.repo_runs().filter(|(r, _)| *r == repo).map(|(_, rows)| (rows.start, rows.end)).collect();
-        (!v.is_empty()).then_some(v)
+    /// Local row runs of `repo` as `[start, end, first_row]` records, ascending
+    /// and disjoint; empty slice when the repo has no rows here. The flat table
+    /// is built once per segment in one allocation and cached for the segment's
+    /// lifetime; per-query lookup borrows a slice with zero allocations.
+    pub(crate) fn repo_ranges(&self, repo: &str) -> &[[u32; 3]] {
+        let table = self.repo_ranges_cache.get_or_init(|| {
+            let n_runs = self.repo_runs().count();
+            let mut table = Vec::with_capacity(n_runs);
+            for (_, r) in self.repo_runs() {
+                table.push([r.start, r.end, r.start]);
+            }
+            table.sort_unstable_by(|a, b| {
+                let ra = self.metas.row(a[2]).repo;
+                let rb = self.metas.row(b[2]).repo;
+                ra.cmp(rb).then(a[0].cmp(&b[0]))
+            });
+            table
+        });
+        let lo = table.partition_point(|rec| self.metas.row(rec[2]).repo < repo);
+        let hi = table.partition_point(|rec| self.metas.row(rec[2]).repo <= repo);
+        &table[lo..hi]
     }
 
     /// [`search_excluding`](Self::search_excluding) over the rows of `repo`
     /// only: the prescan walks that repo's row runs — one
     /// run after a compaction — instead of testing every row of the segment.
     pub fn search_in_repo(&self, q: &[f32], k: usize, dead: &BTreeSet<u32>, repo: &str) -> Vec<(u32, f32)> {
-        let Some(ranges) = self.repo_ranges(repo) else { return Vec::new() };
-        if k == 0 || q.len() != self.dim {
+        let ranges = self.repo_ranges(repo);
+        if ranges.is_empty() || k == 0 || q.len() != self.dim {
             return Vec::new();
         }
         let is_dead = |r: u32| self.tombstones.contains(&r) || dead.contains(&r);
         let qcode = encode_code(q);
         let cb = self.code_bytes();
         let codes = self.codes();
-        let total: usize = ranges.iter().map(|&(s, e)| (e - s) as usize).sum();
+        let total: usize = ranges.iter().map(|r| (r[1] - r[0]) as usize).sum();
         let pool = (k * 8).max(256).min(total.max(1));
         let dist = |r: u32| hamming(&codes[r as usize * cb..(r as usize + 1) * cb], &qcode);
         let mut cands: Vec<(u32, u32)> = ranges
             .par_iter()
-            .map(|&(lo, hi)| prescan_best((lo..hi).filter(|&r| !is_dead(r)), pool, &dist))
+            .map(|r| prescan_best((r[0]..r[1]).filter(|&row| !is_dead(row)), pool, &dist))
             .reduce(Vec::new, |mut a, b| {
                 a.extend(b);
                 a
@@ -818,12 +970,18 @@ impl VecIndex {
     /// prescan pool is then made of matching rows only, instead of a
     /// post-filter over a pool that a large corpus fills with other repos).
     pub fn search_where(&self, q: &[f32], k: usize, dead: &BTreeSet<u32>, keep: &(dyn Fn(u32) -> bool + Sync)) -> Vec<(u32, f32)> {
+        self.search_impl(q, k, dead, Some(keep))
+    }
+
+    fn search_impl(&self, q: &[f32], k: usize, dead: &BTreeSet<u32>, keep: Option<&(dyn Fn(u32) -> bool + Sync)>) -> Vec<(u32, f32)> {
         let n = self.raw_len();
         let live = n.saturating_sub(self.tombstones.len().max(dead.len()));
         if k == 0 || live == 0 || q.len() != self.dim {
             return Vec::new();
         }
-        let is_dead = |r: u32| self.tombstones.contains(&r) || dead.contains(&r) || !keep(r);
+        let is_dead = |r: u32| {
+            self.tombstones.contains(&r) || dead.contains(&r) || keep.is_some_and(|f| !f(r))
+        };
         let dim = self.dim;
 
         if let (Some(h), Some(vectors)) = (&self.hnsw, self.vectors()) {
@@ -839,6 +997,40 @@ impl VecIndex {
             return scored;
         }
 
+        // Quantized ANN: graph walks query-to-int8-row dot products directly on
+        // the mapping (no f32 plane), then rescored with the exact segment score.
+        // Selective predicates keep the exact prescan over matching rows.
+        if keep.is_none() {
+            if let (Some(h), Storage::Quant(_)) = (&self.quant_hnsw, &self.store) {
+                #[cfg(test)]
+                self.ann_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Larger beam than legacy f32 HNSW: keeps recall@10 >= 0.95 on
+                // quantized rows even on high-dimensional random vectors, while
+                // int8 exact rescore stays on just ef candidates.
+                let ef = (k * 80).max(800);
+                let q_dist = |id: u32| 1.0 - self.score(q, id as usize);
+                let cands = h.search_by(&q_dist, ef);
+                let mut scored: Vec<(u32, f32)> = cands
+                    .into_iter()
+                    .filter(|&r| !is_dead(r))
+                    .map(|r| (r, self.score(q, r as usize)))
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                scored.truncate(k);
+                if scored.len() == k {
+                    return scored;
+                }
+                // Heavy tombstoning left fewer than k ANN hits: exact prescan top-up.
+                let fallback = self.prescan_search(q, k, live, &is_dead);
+                return if fallback.len() > scored.len() { fallback } else { scored };
+            }
+        }
+
+        self.prescan_search(q, k, live, &is_dead)
+    }
+
+    fn prescan_search(&self, q: &[f32], k: usize, live: usize, is_dead: &(dyn Fn(u32) -> bool + Sync)) -> Vec<(u32, f32)> {
+        let n = self.raw_len();
         let qcode = encode_code(q);
         let cb = self.code_bytes();
         let codes = self.codes();
@@ -1215,10 +1407,17 @@ impl SegmentWriter {
         self.row_added(meta)
     }
 
-    /// Write the segment at `path` (tmp + rename; no HNSW) and remove a
-    /// tombstone side file left at that path.
+    /// Write the segment at `path` (tmp + rename), remove a tombstone side
+    /// file left at that path, and write its int8 HNSW sidecar when at or
+    /// above the configured threshold.
     pub fn finish(self, path: &Path) -> anyhow::Result<()> {
+        self.finish_with_options(path, &IndexOptions::default())
+    }
+
+    /// [`finish`](Self::finish) with explicit HNSW options.
+    pub fn finish_with_options(self, path: &Path, opts: &IndexOptions) -> anyhow::Result<()> {
         let SegmentWriter { dim, f32_rows, n_rows, mut metas, mut scales, mut rows, mut codes, .. } = self;
+        fs::remove_file(segment_hnsw_path(path)).ok();
         let shape = Shape { f32_rows, dim, n_rows: n_rows as usize, records: metas.len() };
         shape.write(path, |section, out| {
             match section {
@@ -1228,7 +1427,87 @@ impl SegmentWriter {
                 Section::Codes => codes.copy_to(out)?,
             }
             Ok(())
-        })
+        })?;
+        write_segment_hnsw(path, dim, n_rows as usize, f32_rows, opts.hnsw_threshold);
+        Ok(())
+    }
+}
+
+/// `<segment>.cihnsw` for a segment path (`foo.d001.civec` -> `foo.d001.cihnsw`;
+/// for the legacy base `foo.civec` this is the historical `foo.cihnsw` path).
+pub(crate) fn segment_hnsw_path(seg: &Path) -> PathBuf {
+    seg.with_extension("cihnsw")
+}
+
+/// `(file length, mtime nanos)` identity from a metadata object (handle or path).
+fn metadata_sidecar_stamp(meta: &fs::Metadata) -> (u64, u64) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    (meta.len(), mtime_ns)
+}
+
+fn file_sidecar_stamp(file: &fs::File) -> anyhow::Result<(u64, u64)> {
+    Ok(metadata_sidecar_stamp(&file.metadata().context("stat open segment handle")?))
+}
+
+fn segment_sidecar_stamp(seg: &Path) -> anyhow::Result<(u64, u64)> {
+    let meta = fs::metadata(seg).with_context(|| format!("stat {}", seg.display()))?;
+    Ok(metadata_sidecar_stamp(&meta))
+}
+
+/// Build/replace or remove a segment's int8 HNSW sidecar after the segment
+/// itself has been atomically written. A sidecar build or write failure never
+/// fails the segment commit: the sidecar is rebuildable and search falls back
+/// to the flat prescan without it.
+fn write_segment_hnsw(path: &Path, dim: usize, n_rows: usize, f32_rows: bool, threshold: usize) {
+    write_segment_hnsw_hooked(path, dim, n_rows, f32_rows, threshold, &|| {});
+}
+
+fn write_segment_hnsw_hooked(
+    path: &Path,
+    dim: usize,
+    n_rows: usize,
+    f32_rows: bool,
+    threshold: usize,
+    before_build: &dyn Fn(),
+) {
+    let hpath = segment_hnsw_path(path);
+    if f32_rows || n_rows < threshold || n_rows == 0 {
+        if hpath.exists() {
+            fs::remove_file(&hpath).ok();
+        }
+        return;
+    }
+    let res = (|| -> anyhow::Result<()> {
+        let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let handle_stamp = file_sidecar_stamp(&file)?;
+        let check_file = file.try_clone().context("clone segment handle")?;
+        let seg = VecIndex::open_v3(path.to_path_buf(), file)?;
+        ensure!(seg.file_handle_stamp == Some(handle_stamp), "segment handle stamp mismatch");
+        ensure!(seg.raw_len() == n_rows && seg.dim == dim, "written segment shape mismatch");
+        if segment_sidecar_stamp(path).ok() != Some(handle_stamp) {
+            tracing::warn!("{}: segment replaced before HNSW build — skipping sidecar", path.display());
+            return Ok(());
+        }
+        before_build();
+        let h = QuantHnsw::build(n_rows, dim, &|a, b| seg.quant_pair_dist(a, b));
+        // Revalidate after build before publishing: the mmap'd handle itself
+        // must not have been modified in place AND `path` must still name that
+        // same segment. The sidecar is stamped with the pre-build handle stamp,
+        // so even a later swap cannot make a reader accept it for another file.
+        ensure!(file_sidecar_stamp(&check_file)? == handle_stamp, "mapped segment handle changed during HNSW build");
+        if segment_sidecar_stamp(path).ok() != Some(handle_stamp) {
+            tracing::warn!("{}: segment replaced during HNSW build — not publishing sidecar", path.display());
+            return Ok(());
+        }
+        h.save(&hpath, handle_stamp).with_context(|| format!("save {}", hpath.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        tracing::warn!("{}: HNSW sidecar build failed ({e:#}) — using flat search", hpath.display());
     }
 }
 
@@ -1290,6 +1569,7 @@ fn write_carried_as(path: &Path, dim: usize, segs: &[&VecIndex], order: &[(u32, 
     }
     let records = order.iter().map(|&(s, r)| segs[s as usize].metas.record_len(r) as u64).sum();
     let shape = Shape { f32_rows: false, dim, n_rows: order.len(), records };
+    fs::remove_file(segment_hnsw_path(path)).ok();
     let mut codes = Spool::new(dir, "civec-codes", SIDE_IN_MEMORY);
     let code_bytes = dim.div_ceil(8);
     shape.write(path, |section, out| {
@@ -1330,7 +1610,9 @@ fn write_carried_as(path: &Path, dim: usize, segs: &[&VecIndex], order: &[(u32, 
             Section::Codes => codes.copy_to(out)?,
         }
         Ok(())
-    })
+    })?;
+    write_segment_hnsw(path, dim, order.len(), false, IndexOptions::default().hnsw_threshold);
+    Ok(())
 }
 
 /// `<segment>.tomb`: bincode `Vec<u32>` of tombstoned rows.
@@ -1652,7 +1934,8 @@ impl VecSet {
     pub fn repo_rows(&self, repo: &str) -> Vec<Range<u32>> {
         let mut out: Vec<Range<u32>> = Vec::new();
         for (seg, &off) in self.segs.iter().zip(&self.offsets) {
-            out.extend(seg.repo_runs().filter(|(r, _)| *r == repo).map(|(_, rows)| off + rows.start..off + rows.end));
+            let ranges = seg.repo_ranges(repo);
+            out.extend(ranges.iter().map(|r| (off + r[0])..(off + r[1])));
         }
         out
     }
@@ -1814,6 +2097,9 @@ pub fn segment_stats(dir: &Path, model_id: &str) -> (usize, u64, u64) {
 pub fn remove_or_park(seg: &Path) -> anyhow::Result<()> {
     let side = tomb_side_path(seg);
     fs::remove_file(&side).ok();
+    if seg.extension().and_then(|e| e.to_str()) == Some("civec") {
+        fs::remove_file(segment_hnsw_path(seg)).ok();
+    }
     if let Err(e) = fs::remove_file(seg) {
         let parked = seg.with_extension(STALE_EXT);
         fs::rename(seg, &parked)
@@ -1865,7 +2151,7 @@ pub(crate) mod reference {
         (scale, q)
     }
 
-    /// Write one flat segment file at `path` (tmp+rename; no HNSW).
+    /// Write one segment file at `path` (tmp+rename; reference layout, no HNSW).
     pub fn create_segment(
         path: &Path,
         dim: usize,
@@ -1894,6 +2180,11 @@ pub(crate) mod reference {
                 store: Storage::Owned { vectors, codes },
                 tombstones: BTreeSet::new(),
                 hnsw: None,
+                quant_hnsw: None,
+                file_handle_stamp: None,
+                repo_ranges_cache: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                ann_queries: std::sync::atomic::AtomicUsize::new(0),
             };
             idx.write_file()?;
             let side = tomb_side_path(path);
@@ -2199,8 +2490,8 @@ mod tests {
         VecIndex::create_segment(&seg, dim, rows.clone()).unwrap();
         let idx = VecIndex::open_segment(&seg).unwrap();
         assert_eq!(idx.repo_runs().count(), 12);
-        assert_eq!(idx.repo_ranges("b").unwrap().len(), 4);
-        assert!(idx.repo_ranges("zzz").is_none());
+        assert_eq!(idx.repo_ranges("b").len(), 4);
+        assert!(idx.repo_ranges("zzz").is_empty());
         let dead = BTreeSet::from([7u32, 51, 52]);
         for _ in 0..10 {
             let q = norm((0..dim).map(|_| rng.next_f32()).collect());
@@ -2214,6 +2505,63 @@ mod tests {
         let set = VecSet::open(tmp.path(), "m").unwrap().unwrap();
         let q = norm((0..dim).map(|_| rng.next_f32()).collect());
         assert_eq!(set.search_repo(&q, 5, "c"), set.search_where(&q, 5, &|m| m.repo == "c"));
+    }
+
+    #[test]
+    fn cached_repo_ranges_match_runs_and_walks_across_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (dim, rows_per_seg) = (32usize, 900usize);
+        let mut rng = Rng(0x55AA_1234_9999);
+        for s in 0..3 {
+            let rows: Vec<(VecRowMeta, Vec<f32>)> = (0..rows_per_seg)
+                .map(|i| {
+                    let repo = ["alpha", "beta", "gamma"][(i / 13 + s) % 3];
+                    (meta(repo, &format!("s{s}_f{i}.rs")), norm((0..dim).map(|_| rng.next_f32()).collect()))
+                })
+                .collect();
+            VecIndex::create_segment(&dir.join(format!("m.d{s}.civec")), dim, rows).unwrap();
+        }
+        let set = VecSet::open(dir, "m").unwrap().unwrap();
+        for repo in ["alpha", "beta", "gamma", "missing"] {
+            for seg in set.segments() {
+                let uncached: Vec<(u32, u32)> = seg
+                    .repo_runs()
+                    .filter(|(r, _)| *r == repo)
+                    .map(|(_, rows)| (rows.start, rows.end))
+                    .collect();
+                // Merge adjacent equal-boundary runs the same way the cache does.
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (s, e) in uncached {
+                    if let Some(last) = merged.last_mut() {
+                        if last.1 == s {
+                            last.1 = e;
+                            continue;
+                        }
+                    }
+                    merged.push((s, e));
+                }
+                let got: Vec<(u32, u32)> = seg.repo_ranges(repo).iter().map(|r| (r[0], r[1])).collect();
+                assert_eq!(got, merged);
+                assert!(seg.repo_ranges_cache.get().is_some(), "cache populated lazily");
+            }
+            // Repeat lookups hit the cache and stay exact.
+            for _ in 0..3 {
+                let got = set.repo_rows(repo);
+                let mut want: Vec<Range<u32>> = Vec::new();
+                for g in 0..set.raw_len() as u32 {
+                    if set.row_meta(g).repo == repo {
+                        match want.last_mut() {
+                            Some(last) if last.end == g => last.end = g + 1,
+                            _ => want.push(g..(g + 1)),
+                        }
+                    }
+                }
+                assert_eq!(got, want, "cached repo_rows equals merged row walk for {repo}");
+            }
+            let query = norm((0..dim).map(|_| rng.next_f32()).collect());
+            assert_eq!(set.search_repo(&query, 10, repo), set.search_where(&query, 10, &|m| m.repo == repo));
+        }
     }
 
     #[test]
@@ -3035,5 +3383,523 @@ mod tests {
         let (new, old) = carry(&[&mapped, &owned, &quant], true);
         assert!(new == old, "the f32 layout differs");
         assert_eq!(&new[..8], MAGIC);
+    }
+
+    /// A v3 int8 segment written above the HNSW threshold gets a sidecar,
+    /// walks quantized rows for search with recall >= 0.95, reloads from
+    /// disk deterministically, and falls back cleanly on corrupt/stale files.
+    #[test]
+    fn v3_segment_hnsw_recall_tombstones_and_sidecar_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (dim, n, k) = (128usize, 2_000usize, 10usize);
+        let mut rng = Rng(0x1234_9876_ABCD_5555);
+        let rows: Vec<(VecRowMeta, Vec<f32>)> = (0..n)
+            .map(|i| {
+                let repo = ["r0", "r1", "r2"][(i / 17) % 3];
+                (meta(repo, &format!("f{i}.rs")), norm((0..dim).map(|_| rng.next_f32()).collect()))
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> =
+            (0..20).map(|_| norm((0..dim).map(|_| rng.next_f32()).collect())).collect();
+        let seg = dir.join("m.d0001.civec");
+        let hpath = segment_hnsw_path(&seg);
+
+        let mut w = SegmentWriter::new(dir, dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(&seg, &IndexOptions { hnsw_threshold: 500 }).unwrap();
+        assert!(hpath.exists(), "above-threshold v3 write wrote .cihnsw sidecar");
+        assert_eq!(&fs::read(&seg).unwrap()[..8], MAGIC_V3);
+
+        let idx = VecIndex::open_segment(&seg).unwrap();
+        assert!(idx.quant_hnsw.is_some(), "open_segment loaded int8 HNSW");
+        assert_eq!(idx.ann_queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let mut recall = 0.0;
+        for q in &queries {
+            let before = idx.ann_queries.load(std::sync::atomic::Ordering::Relaxed);
+            let hits = idx.search(q, k);
+            assert_eq!(
+                idx.ann_queries.load(std::sync::atomic::Ordering::Relaxed),
+                before + 1,
+                "search used the HNSW path"
+            );
+            assert_eq!(hits.len(), k);
+            let mut brute: Vec<(u32, f32)> =
+                rows.iter().enumerate().map(|(i, (_, v))| (i as u32, dot(q, v))).collect();
+            brute.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            brute.truncate(k);
+            let got: std::collections::BTreeSet<u32> = hits.iter().map(|h| h.0).collect();
+            let truth: std::collections::BTreeSet<u32> = brute.iter().map(|h| h.0).collect();
+            recall += got.intersection(&truth).count() as f64 / k as f64;
+        }
+        recall /= queries.len() as f64;
+        assert!(recall >= 0.95, "v3 HNSW recall@10 {recall:.4} < 0.95");
+
+        // Reload from disk: identical answers, sorted by (score desc, row asc).
+        let reloaded = VecIndex::open_segment(&seg).unwrap();
+        assert!(reloaded.quant_hnsw.is_some());
+        for q in &queries {
+            let a = idx.search(q, k);
+            let b = reloaded.search(q, k);
+            assert_eq!(a, b, "in-memory and reloaded ANN results match");
+            assert!(b.windows(2).all(|pair| {
+                pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 < pair[1].0)
+            }), "score desc, row asc tie order");
+        }
+
+        // Repo-scoped and filtered searches stay exact over repo runs and agree.
+        let dead = BTreeSet::from([0u32, 1, 2, 50]);
+        let before = reloaded.ann_queries.load(std::sync::atomic::Ordering::Relaxed);
+        for repo in ["r0", "r1", "r2"] {
+            let scoped = reloaded.search_in_repo(&queries[0], k, &dead, repo);
+            let filtered =
+                reloaded.search_where(&queries[0], k, &dead, &|r| reloaded.row_meta(r).repo == repo);
+            assert_eq!(scoped, filtered, "repo {repo} filtered equality");
+            assert!(scoped.iter().all(|&(r, _)| reloaded.row_meta(r).repo == repo && !dead.contains(&r)));
+        }
+        assert_eq!(reloaded.ann_queries.load(std::sync::atomic::Ordering::Relaxed), before);
+
+        // Tombstoning heavy candidates triggers exact prescan top-up; dead rows never returned.
+        let q = &queries[0];
+        let ann_cands: BTreeSet<u32> = reloaded
+            .quant_hnsw
+            .as_ref()
+            .unwrap()
+            .search_by(&|id| 1.0 - reloaded.score(q, id as usize), 400)
+            .into_iter()
+            .collect();
+        let topped = reloaded.search_excluding(q, k, &ann_cands);
+        assert_eq!(topped.len(), k);
+        assert!(topped.iter().all(|(r, _)| !ann_cands.contains(r)));
+
+        // Persist side-file tombstones and reopen: ANN still loads and skips them.
+        drop((idx, reloaded));
+        let mut owned = VecIndex::open_segment(&seg).unwrap();
+        let deleted = owned.delete_where(|m| m.repo == "r1");
+        assert!(deleted > 0);
+        owned.save_tombstones().unwrap();
+        drop(owned);
+        let tomb_open = VecIndex::open_segment(&seg).unwrap();
+        assert!(tomb_open.quant_hnsw.is_some(), "sidecar survives tombstone side files");
+        let hits = tomb_open.search(q, k);
+        assert_eq!(hits.len(), k);
+        assert!(hits.iter().all(|(r, _)| !tomb_open.is_deleted(*r)));
+
+        // Corrupt sidecar: ignored on open, search falls back to flat prescan.
+        let good_bytes = fs::read(&hpath).unwrap();
+        fs::write(&hpath, b"CIHNSW2\0garbage").unwrap();
+        let corrupt = VecIndex::open_segment(&seg).unwrap();
+        assert!(corrupt.quant_hnsw.is_none());
+        let c_before = corrupt.ann_queries.load(std::sync::atomic::Ordering::Relaxed);
+        let corrupt_hits = corrupt.search(q, k);
+        assert_eq!(corrupt.ann_queries.load(std::sync::atomic::Ordering::Relaxed), c_before);
+        drop(corrupt);
+        fs::remove_file(&hpath).unwrap();
+        let no_side = VecIndex::open_segment(&seg).unwrap();
+        assert_eq!(corrupt_hits, no_side.search(q, k), "corrupt sidecar fallback equals flat search");
+        drop(no_side);
+
+        // Stale sidecar (segment mtime changed since build): rejected on open.
+        fs::write(&hpath, &good_bytes).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        f.set_modified(future).unwrap();
+        drop(f);
+        let stale = VecIndex::open_segment(&seg).unwrap();
+        assert!(stale.quant_hnsw.is_none(), "mtime-mismatched sidecar rejected");
+        drop(stale);
+
+        // remove_or_park removes the sidecar too.
+        remove_or_park(&seg).unwrap();
+        assert!(!hpath.exists(), "remove_or_park cleaned sidecar");
+    }
+
+    #[test]
+    fn v3_segment_below_threshold_is_flat_and_clears_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (dim, n) = (32usize, 60usize);
+        let mut rng = Rng(0x7777_1111);
+        let rows: Vec<(VecRowMeta, Vec<f32>)> = (0..n)
+            .map(|i| (meta("r", &format!("f{i}.rs")), norm((0..dim).map(|_| rng.next_f32()).collect())))
+            .collect();
+        let seg = dir.join("m.d9.civec");
+        let hpath = segment_hnsw_path(&seg);
+
+        let mut w = SegmentWriter::new(dir, dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(&seg, &IndexOptions { hnsw_threshold: 100 }).unwrap();
+        assert!(!hpath.exists());
+        let idx = VecIndex::open_segment(&seg).unwrap();
+        assert!(idx.quant_hnsw.is_none());
+        let q = norm((0..dim).map(|_| rng.next_f32()).collect());
+        let mut brute: Vec<(u32, f32)> =
+            rows.iter().enumerate().map(|(i, _)| (i as u32, idx.score(&q, i))).collect();
+        brute.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        brute.truncate(10);
+        assert_eq!(idx.search(&q, 10), brute);
+
+        // Rewrite at threshold then below threshold: sidecar is removed.
+        drop(idx);
+        let mut w = SegmentWriter::new(dir, dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(&seg, &IndexOptions { hnsw_threshold: 50 }).unwrap();
+        assert!(hpath.exists());
+        let mut w = SegmentWriter::new(dir, dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(&seg, &IndexOptions { hnsw_threshold: 100 }).unwrap();
+        assert!(!hpath.exists(), "shrinking threshold removes stale sidecar");
+        assert!(VecIndex::open_segment(&seg).unwrap().quant_hnsw.is_none());
+
+        // Legacy base name with v3 rows loads via VecIndex::open too.
+        let base = VecIndex::file_path(dir, "base");
+        let mut w = SegmentWriter::new(dir, dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(&base, &IndexOptions { hnsw_threshold: 50 }).unwrap();
+        let opened = VecIndex::open(dir, "base").unwrap().unwrap();
+        assert!(matches!(opened.store, Storage::Quant(_)) && opened.quant_hnsw.is_some());
+    }
+
+    /// Opt-in production timing comparison (run in --release with --ignored --nocapture).
+    /// Measures segment write, serial vs parallel int8 graph build (serial only
+    /// for n <= 50_000), sidecar reload, and ANN vs flat prescan query latency/recall.
+    #[test]
+    #[ignore]
+    fn quant_hnsw_timing_comparison() {
+        use std::time::Instant;
+        let n: usize = std::env::var("INDEXIO_ANN_BENCH_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50_000);
+        let dim: usize = std::env::var("INDEXIO_ANN_BENCH_DIM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+        let rows: Vec<(VecRowMeta, Vec<f32>)> = (0..n)
+            .map(|i| (meta("r", &format!("f{i}.rs")), norm((0..dim).map(|_| rng.next_f32()).collect())))
+            .collect();
+
+        let seg = tmp.path().join("bench.d1.civec");
+        let mut w = SegmentWriter::new(tmp.path(), dim).unwrap();
+        for (m, v) in &rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        let t_w = Instant::now();
+        w.finish_with_options(&seg, &IndexOptions { hnsw_threshold: usize::MAX }).unwrap();
+        let seg_write_ms = t_w.elapsed().as_secs_f64() * 1e3;
+
+        let ser_ms = if n <= 50_000 {
+            let f = fs::File::open(&seg).unwrap();
+            let m_only = VecIndex::open_v3(seg.clone(), f).unwrap();
+            let opts = HnswOptions::default();
+            let t = Instant::now();
+            let h = Hnsw::build_by(n, dim, &|a, b| m_only.quant_pair_dist(a, b), &opts);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            drop(h);
+            ms
+        } else {
+            0.0
+        };
+
+        let t2b = Instant::now();
+        write_segment_hnsw(&seg, dim, n, false, n);
+        let sidecar_build_save_ms = t2b.elapsed().as_secs_f64() * 1e3;
+        eprintln!("SIDE build_save_ms={sidecar_build_save_ms:.1}");
+        let t3 = Instant::now();
+        let idx = VecIndex::open_segment(&seg).unwrap();
+        let open_ms = t3.elapsed().as_secs_f64() * 1e3;
+        assert!(idx.quant_hnsw.is_some());
+
+        let queries: Vec<Vec<f32>> =
+            (0..20).map(|_| norm((0..dim).map(|_| rng.next_f32()).collect())).collect();
+        let mut truths_f32 = Vec::new();
+        let mut truths_i8 = Vec::new();
+        for q in &queries {
+            let mut bf: Vec<(u32, f32)> =
+                rows.par_iter().enumerate().map(|(i, (_, v))| (i as u32, dot(q, v))).collect();
+            bf.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            bf.truncate(10);
+            truths_f32.push(bf.into_iter().map(|(id, _)| id).collect::<std::collections::BTreeSet<u32>>());
+            let mut bi: Vec<(f32, u32)> =
+                (0..n as u32).into_par_iter().map(|r| (idx.score(q, r as usize), r)).collect();
+            bi.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            bi.truncate(10);
+            truths_i8.push(bi.into_iter().map(|(_, id)| id).collect::<std::collections::BTreeSet<u32>>());
+        }
+        let ceil: f64 = (0..queries.len())
+            .map(|i| truths_f32[i].intersection(&truths_i8[i]).count() as f64 / 10.0)
+            .sum::<f64>()
+            / queries.len() as f64;
+
+        for q in &queries {
+            let _ = idx.search(q, 10);
+        }
+        let t_ann = Instant::now();
+        let mut rec_f32 = 0.0;
+        let mut rec_i8 = 0.0;
+        for (qi, q) in queries.iter().enumerate() {
+            let hits = idx.search(q, 10);
+            let got: std::collections::BTreeSet<u32> = hits.iter().map(|h| h.0).collect();
+            rec_f32 += got.intersection(&truths_f32[qi]).count() as f64 / 10.0;
+            rec_i8 += got.intersection(&truths_i8[qi]).count() as f64 / 10.0;
+        }
+        let ann_avg_us = t_ann.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+        rec_f32 /= queries.len() as f64;
+        rec_i8 /= queries.len() as f64;
+
+        let dead: BTreeSet<u32> = BTreeSet::new();
+        for q in &queries {
+            let _ = idx.prescan_search(q, 10, n, &|r| dead.contains(&r));
+        }
+        let t_flat = Instant::now();
+        for q in &queries {
+            let _ = idx.prescan_search(q, 10, n, &|r| dead.contains(&r));
+        }
+        let flat_avg_us = t_flat.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+
+        let side_bytes = fs::metadata(segment_hnsw_path(&seg)).unwrap().len();
+        eprintln!(
+            "BENCH n={n} dim={dim} seg_write_ms={seg_write_ms:.1} ser_int8_ms={ser_ms:.1} \
+             sidecar_build_save_ms={sidecar_build_save_ms:.1} speedup={:.2} \
+             open_segment_ms={open_ms:.2} sidecar_bytes={side_bytes} quant_ceil={ceil:.4} \
+             ann_avg_us={ann_avg_us:.1} rec_f32={rec_f32:.4} rec_int8={rec_i8:.4} flat_avg_us={flat_avg_us:.1}",
+            if ser_ms > 0.0 { ser_ms / sidecar_build_save_ms } else { 0.0 },
+        );
+        assert!(rec_f32 >= 0.95, "ANN recall@10 vs f32 {rec_f32:.4} < 0.95");
+    }
+
+    /// Write a v3 segment without a sidecar and pin its mtime deterministically.
+    fn write_v3_pinned(path: &Path, dim: usize, rows: &[(VecRowMeta, Vec<f32>)], mtime_secs: u64) -> (u64, u64) {
+        let mut w = SegmentWriter::new(path.parent().unwrap(), dim).unwrap();
+        for (m, v) in rows {
+            w.push(&m.as_row(), v).unwrap();
+        }
+        w.finish_with_options(path, &IndexOptions { hnsw_threshold: usize::MAX }).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
+        f.set_modified(t).unwrap();
+        drop(f);
+        file_sidecar_stamp(&fs::File::open(path).unwrap()).unwrap()
+    }
+
+    fn planted_rows(dim: usize, n: usize, seed: u64, nn_row: usize, q: &[f32]) -> Vec<(VecRowMeta, Vec<f32>)> {
+        let mut rng = Rng(seed);
+        let mut rows: Vec<(VecRowMeta, Vec<f32>)> = (0..n)
+            .map(|i| (meta("r", &format!("f{i}.rs")), norm((0..dim).map(|_| rng.next_f32()).collect())))
+            .collect();
+        rows[nn_row] = (
+            meta("r", &format!("planted_{nn_row}.rs")),
+            norm(q.iter().map(|&x| x * 0.999 + 0.001 * rng.next_f32()).collect()),
+        );
+        rows
+    }
+
+    #[test]
+    fn sidecar_build_blocked_during_segment_swap_never_publishes_mismatched_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (dim, n, threshold) = (64usize, 150usize, 50usize);
+        let seg = dir.join("m.d1.civec");
+        let q_a = norm((0..dim).map(|i| if i < 4 { 1.0 + i as f32 * 0.1 } else { 0.05 * i as f32 }).collect());
+        let q_b = norm((0..dim).map(|i| if i % 5 == 0 { -2.0 } else { 0.3 * i as f32 }).collect());
+        let rows_a = planted_rows(dim, n, 0xA1, 11, &q_a);
+        let rows_b = planted_rows(dim, n, 0xB2, 77, &q_b);
+
+        let stamp_a = write_v3_pinned(&seg, dim, &rows_a, 1_700_000_000);
+        // Baseline sidecar A exists and loads before any swap.
+        write_segment_hnsw(&seg, dim, n, false, threshold);
+        assert!(segment_hnsw_path(&seg).exists());
+        let base = VecIndex::open_segment(&seg).unwrap();
+        assert!(base.quant_hnsw.is_some());
+        drop(base);
+
+        // Stage segment B at a separate stem with its own valid sidecar B.
+        let stage_b = dir.join("stage_b.civec");
+        let stamp_b = write_v3_pinned(&stage_b, dim, &rows_b, 1_700_003_600);
+        assert_ne!(stamp_a, stamp_b, "controlled distinct stamps");
+        assert_eq!(stamp_a.0, stamp_b.0, "same file length possible; same n_rows/dim anyway");
+        write_segment_hnsw(&stage_b, dim, n, false, threshold);
+        let sidecar_b_bytes = fs::read(segment_hnsw_path(&stage_b)).unwrap();
+
+        // Variant 1: segment path swapped while sidecar build is blocked; old
+        // sidecar A is left behind and must never load on new segment B.
+        let parked_a = dir.join("parked_a.parked");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b_worker = std::sync::Arc::clone(&barrier);
+        let seg_w = seg.clone();
+        let h = std::thread::spawn(move || {
+            write_segment_hnsw_hooked(&seg_w, dim, n, false, threshold, &|| {
+                tx.send(()).unwrap();
+                b_worker.wait();
+            });
+        });
+        rx.recv().unwrap(); // worker is blocked inside hook before HNSW build
+        fs::rename(&seg, &parked_a).unwrap();
+        fs::copy(&stage_b, &seg).unwrap();
+        // fs::copy copies mtime on Windows or sets current mtime: pin exact B mtime.
+        let fb = fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        fb.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_003_600)).unwrap();
+        drop(fb);
+        assert_eq!(segment_sidecar_stamp(&seg).unwrap(), stamp_b);
+        barrier.wait(); // release blocked build
+        h.join().unwrap();
+
+        assert_eq!(segment_sidecar_stamp(&seg).unwrap(), stamp_b);
+        let opened = VecIndex::open_segment(&seg).unwrap();
+        assert!(opened.quant_hnsw.is_none(), "old sidecar A rejected on replacement segment B");
+        let hits = opened.search(&q_b, 10);
+        assert_eq!(hits[0].0, 77, "flat fallback returns segment B's planted NN");
+        assert_eq!(opened.ann_queries.load(std::sync::atomic::Ordering::Relaxed), 0, "no ANN on mismatched sidecar");
+
+        // Variant 2: another writer publishes valid sidecar B at the shared
+        // sidecar path while stale build for old segment C is blocked; stale
+        // build must neither overwrite sidecar B nor mispair.
+        let seg_c = dir.join("m.d2.civec");
+        let _stamp_c = write_v3_pinned(&seg_c, dim, &rows_a, 1_700_001_800);
+        // Remove any sidecar left on seg_c, then pre-create a decoy sidecar A copy
+        // so we can also prove stale build didn't overwrite it mid-flight.
+        let hpath_c = segment_hnsw_path(&seg_c);
+        fs::remove_file(&hpath_c).ok();
+        let stage_b2 = dir.join("stage_b2.civec");
+        fs::copy(dir.join("m.d1.civec"), &stage_b2).unwrap();
+        let fb2 = fs::OpenOptions::new().write(true).open(&stage_b2).unwrap();
+        fb2.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_003_600)).unwrap();
+        drop(fb2);
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let bar2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bw2 = std::sync::Arc::clone(&bar2);
+        let seg_cw = seg_c.clone();
+        let worker2 = std::thread::spawn(move || {
+            write_segment_hnsw_hooked(&seg_cw, dim, n, false, threshold, &|| {
+                tx2.send(()).unwrap();
+                bw2.wait();
+            });
+        });
+        rx2.recv().unwrap();
+        // Publish sidecar B at hpath_c (as a concurrent writer finishing first),
+        // and replace segment C with segment B rows at the same path.
+        let cur_parked = dir.join("parked_c.parked");
+        fs::rename(&seg_c, &cur_parked).unwrap();
+        fs::copy(&stage_b2, &seg_c).unwrap();
+        let fb3 = fs::OpenOptions::new().write(true).open(&seg_c).unwrap();
+        fb3.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_003_600)).unwrap();
+        drop(fb3);
+        fs::write(&hpath_c, &sidecar_b_bytes).unwrap();
+        bar2.wait();
+        worker2.join().unwrap();
+
+        assert_eq!(fs::read(&hpath_c).unwrap(), sidecar_b_bytes, "stale blocked build never overwrote sidecar B");
+        let reopened = VecIndex::open_segment(&seg_c).unwrap();
+        assert!(reopened.quant_hnsw.is_some(), "new segment B pairs with valid sidecar B");
+        assert!(reopened.search(&q_b, 10)[0].0 == 77, "sidecar B graph finds B planted NN");
+        assert!(reopened.ann_queries.load(std::sync::atomic::Ordering::Relaxed) > 0, "ANN path used on valid pair");
+    }
+
+    #[test]
+    fn open_segment_blocked_load_never_pairs_old_mapping_with_replacement_sidecar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (dim, n, threshold) = (64usize, 150usize, 50usize);
+        let seg = dir.join("m.d10.civec");
+        let q_a = norm((0..dim).map(|i| if i < 3 { 2.0 + i as f32 } else { 0.02 * i as f32 }).collect());
+        let q_b = norm((0..dim).map(|i| if i % 4 == 0 { -3.0 } else { 0.2 * i as f32 }).collect());
+        let rows_a = planted_rows(dim, n, 0xC3, 13, &q_a);
+        let rows_b = planted_rows(dim, n, 0xD4, 99, &q_b);
+
+        let _sa = write_v3_pinned(&seg, dim, &rows_a, 1_700_010_000);
+        write_segment_hnsw(&seg, dim, n, false, threshold);
+        let good = VecIndex::open_segment(&seg).unwrap();
+        assert!(good.quant_hnsw.is_some());
+        drop(good);
+
+        // Staged B segment and its valid sidecar B (stamp S_B).
+        let stage_b = dir.join("load_stage_b.civec");
+        let stamp_b = write_v3_pinned(&stage_b, dim, &rows_b, 1_700_013_600);
+        write_segment_hnsw(&stage_b, dim, n, false, threshold);
+        let sidecar_b_bytes = fs::read(segment_hnsw_path(&stage_b)).unwrap();
+        let hpath = segment_hnsw_path(&seg);
+
+        // Case 1: mapping of A captured, then path swaps to B while sidecar A
+        // still sits at hpath. Sidecar A stamp matches handle A, so ONLY the
+        // post-load path-vs-handle revalidation can catch this swap.
+        let mut mapped_a = VecIndex::open_file(seg.clone()).unwrap();
+        assert!(mapped_a.quant_hnsw.is_none());
+        let orig_a_stamp = mapped_a.file_handle_stamp.unwrap();
+        assert_eq!(segment_sidecar_stamp(&seg).unwrap(), orig_a_stamp);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bw = std::sync::Arc::clone(&barrier);
+        let h = std::thread::spawn(move || {
+            mapped_a.load_quant_hnsw_sidecar_hooked(&|| {
+                tx.send(()).unwrap();
+                bw.wait();
+            });
+            mapped_a
+        });
+        rx.recv().unwrap();
+        let parked = dir.join("case1_a.parked");
+        fs::rename(&seg, &parked).unwrap();
+        fs::copy(&stage_b, &seg).unwrap();
+        let fb = fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        fb.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_013_600)).unwrap();
+        drop(fb);
+        assert_eq!(segment_sidecar_stamp(&seg).unwrap(), stamp_b);
+        assert!(!fs::read(&hpath).unwrap().is_empty(), "sidecar A still in place");
+        barrier.wait();
+        let loaded_a = h.join().unwrap();
+        assert!(loaded_a.quant_hnsw.is_none(), "post-load path revalidation rejected pairing of old mapping with swapped path");
+
+        // Case 2: fresh old mapping D; during load path swaps to B and sidecar
+        // path is replaced by sidecar B. Old handle stamp rejects sidecar B.
+        let seg2 = dir.join("m.d11.civec");
+        let stamp_d = write_v3_pinned(&seg2, dim, &rows_a, 1_700_010_000);
+        write_segment_hnsw(&seg2, dim, n, false, threshold);
+        let hpath2 = segment_hnsw_path(&seg2);
+        let mut mapped_d = VecIndex::open_file(seg2.clone()).unwrap();
+        assert_eq!(mapped_d.file_handle_stamp, Some(stamp_d));
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let bar2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bw2 = std::sync::Arc::clone(&bar2);
+        let h2 = std::thread::spawn(move || {
+            mapped_d.load_quant_hnsw_sidecar_hooked(&|| {
+                tx2.send(()).unwrap();
+                bw2.wait();
+            });
+            mapped_d
+        });
+        rx2.recv().unwrap();
+        let parked2 = dir.join("case2_d.parked");
+        fs::rename(&seg2, &parked2).unwrap();
+        fs::copy(&stage_b, &seg2).unwrap();
+        let fb2 = fs::OpenOptions::new().write(true).open(&seg2).unwrap();
+        fb2.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_013_600)).unwrap();
+        drop(fb2);
+        fs::write(&hpath2, &sidecar_b_bytes).unwrap();
+        bar2.wait();
+        let loaded_d = h2.join().unwrap();
+        assert!(loaded_d.quant_hnsw.is_none(), "old mapping D never takes sidecar B");
+
+        // Sanity: normal open_segment of B segment with sidecar B DOES load HNSW.
+        // (hpath for seg has sidecar A stale -> rejected; hpath2 has sidecar B valid -> loaded.)
+        let fresh_b = VecIndex::open_segment(&seg2).unwrap();
+        assert!(fresh_b.quant_hnsw.is_some(), "normal open loads matching sidecar B");
+        assert_eq!(fresh_b.search(&q_b, 10)[0].0, 99, "B graph returns B planted NN");
     }
 }

@@ -1,0 +1,16 @@
+{
+  "indexio": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "indexio hook antigravity",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|read_file|view_file|grep_search"
+      }
+    ]
+  }
+}

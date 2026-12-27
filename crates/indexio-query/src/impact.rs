@@ -1160,6 +1160,7 @@ mod tests {
                 calls,
                 raw_len: content.len() as u32,
                 lang,
+                graph: indexio_types::FileGraph::default(),
             };
             let meta = DocMeta {
                 blob: BlobId::from_content(content),

@@ -1,0 +1,1 @@
+{"toolName":"bash","toolArgs":{"command":"cat src/code.rs","description":"read lib","timeout":30000},"cwd":"$CWD","hookEventName":"preToolUse"}

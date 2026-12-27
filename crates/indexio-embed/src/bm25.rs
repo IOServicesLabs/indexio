@@ -11,7 +11,7 @@
 //!
 //! On-disk format:
 //! ```text
-//! magic "CIBM25 1" (8B) | u32 n_rows | u32 n_terms (df-table size)
+//! magic "CIBM25 1" or "CIBM25 2" (8B) | u32 n_rows | u32 n_terms (df-table size)
 //! | u32 avg_body_len | u32 avg_header_len (rounded token counts)
 //! | u64 fst_len | FST bytes (term -> postings offset)
 //! | u64 postings_len | postings: per term LEB128 df, then df x
@@ -19,6 +19,15 @@
 //! | u64 rowlens_len | n_rows x (u16 body_len, u8 header_len)
 //! | u64 tomb_len | bincode sorted Vec<u32> tombstones
 //! ```
+//!
+//! In `"CIBM25 2"` (written now) each posting list is `LEB128 df | LEB128
+//! payload_len | payload (df x triples) | tag u64 LE`, where `tag` is the
+//! first 8 bytes of blake3 over `header || payload` (the LEB128 header bytes
+//! plus the triples). A list's integrity is thus proven by hashing its
+//! bytes rather than decoding every triple: `term_df` verifies the tag once
+//! per segment (cached per list offset), and scoring runs a single pass over
+//! a list whose tag already verified. `"CIBM25 1"` lists carry no tag and
+//! are validated by walking the triples once, likewise cached.
 //!
 //! Format notes:
 //! - The file is read with safe `std::fs::read` into owned memory at open
@@ -37,7 +46,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, ensure, Context};
 use memmap2::Mmap;
@@ -71,7 +80,8 @@ use crate::embed::stopwords;
 use crate::rindex::tokenize;
 use crate::spool::{scratch_file, Spool};
 
-const MAGIC: &[u8; 8] = b"CIBM25 1";
+const MAGIC_V1: &[u8; 8] = b"CIBM25 1";
+const MAGIC_V2: &[u8; 8] = b"CIBM25 2";
 /// BM25F parameters: short, uniform-length chunks justify the
 /// low b (b in 0.3-0.4 suits passage-like docs).
 const K1: f64 = 1.0;
@@ -93,9 +103,21 @@ pub struct ChunkBm25 {
     /// Per term at its offset: LEB128 df, then df x (row_delta, tf_body,
     /// tf_header) LEB128 triples.
     postings: Bytes,
-    /// Per row: (body_len, header_len) in unigram tokens (saturating).
+    /// True for `"CIBM25 2"` posting lists (tagged), false for `"CIBM25 1"`.
+    v2: bool,
+    /// Per-row: (body_len, header_len) in unigram tokens (saturating).
     row_lens: Vec<(u16, u8)>,
     tombstones: BTreeSet<u32>,
+    /// Validated df per list byte offset: `Some(df)` for an intact list,
+    /// `None` for a damaged one. Tied to the `(ptr, len)` of `postings` so
+    /// replacing the buffer in place cannot hit a stale entry.
+    df_cache: Mutex<HashMap<usize, DfCacheEntry>>,
+}
+
+struct DfCacheEntry {
+    ptr: usize,
+    len: usize,
+    df: Option<u32>,
 }
 
 pub(crate) fn file_path(dir: &Path, ns: &str) -> PathBuf {
@@ -123,6 +145,7 @@ fn leb128_len(v: u64) -> u64 {
     u64::from((64 - v.leading_zeros()).max(1).div_ceil(7))
 }
 
+#[inline]
 fn leb128_read(buf: &[u8], off: &mut usize) -> Option<u64> {
     let mut v = 0u64;
     let mut shift = 0u32;
@@ -140,12 +163,12 @@ fn leb128_read(buf: &[u8], off: &mut usize) -> Option<u64> {
     }
 }
 
-/// Decode the posting list at `off`: returns (df, [(row, tf_body,
-/// tf_header)]). `None` on truncation/corruption.
 #[cfg(test)]
-fn decode_postings(buf: &[u8], mut off: usize) -> Option<(u32, Vec<(u32, u32, u32)>)> {
-    let df = leb128_read(buf, &mut off)? as u32;
-    let mut out = Vec::with_capacity(df as usize);
+static TRIPLES_WALKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn decode_triples(buf: &[u8], mut off: usize, df: u32) -> Option<Vec<(u32, u32, u32)>> {
+    let mut out = Vec::with_capacity(df.min(1 << 20) as usize);
     let mut row = 0u64;
     for _ in 0..df {
         row = row.checked_add(leb128_read(buf, &mut off)?)?;
@@ -153,24 +176,132 @@ fn decode_postings(buf: &[u8], mut off: usize) -> Option<(u32, Vec<(u32, u32, u3
         let tf_header = leb128_read(buf, &mut off)? as u32;
         out.push((u32::try_from(row).ok()?, tf_body, tf_header));
     }
-    Some((df, out))
+    Some(out)
 }
 
-/// Walk the posting list at `off`, handing each `(row, tf_body, tf_header)`
-/// to `f`: returns df, `None` on truncation/corruption (where
-/// [`decode_postings`] gives `None`; `f` has then seen the postings before
-/// the damage). Nothing is allocated: a query term in two rows of five
-/// has a posting list of megabytes once decoded.
-fn walk_postings(buf: &[u8], mut off: usize, mut f: impl FnMut(u32, u32, u32)) -> Option<u32> {
+/// Decode the v1 posting list at `off`: returns (df, [(row, tf_body,
+/// tf_header)]). `None` on truncation/corruption.
+#[cfg(test)]
+fn decode_postings(buf: &[u8], mut off: usize) -> Option<(u32, Vec<(u32, u32, u32)>)> {
     let df = leb128_read(buf, &mut off)? as u32;
+    decode_triples(buf, off, df).map(|out| (df, out))
+}
+
+/// Walk `df` LEB128 triples starting at `off`, handing each `(row, tf_body,
+/// tf_header)` to `f`: returns df, `None` on truncation/corruption.
+#[inline]
+fn walk_triples(buf: &[u8], mut off: usize, df: u32, mut f: impl FnMut(u32, u32, u32)) -> Option<u32> {
     let mut row = 0u64;
     for _ in 0..df {
+        #[cfg(test)]
+        TRIPLES_WALKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         row = row.checked_add(leb128_read(buf, &mut off)?)?;
         let tf_body = leb128_read(buf, &mut off)? as u32;
         let tf_header = leb128_read(buf, &mut off)? as u32;
         f(u32::try_from(row).ok()?, tf_body, tf_header);
     }
     Some(df)
+}
+
+/// Walk the v1 posting list at `off`, handing each `(row, tf_body, tf_header)`
+/// to `f`: returns df, `None` on truncation/corruption (where
+/// `f` has then seen the postings before the damage). Nothing is allocated:
+/// a query term in two rows of five has a posting list of megabytes once
+/// decoded.
+fn walk_postings(buf: &[u8], off: usize, f: impl FnMut(u32, u32, u32)) -> Option<u32> {
+    let mut off = off;
+    let df = leb128_read(buf, &mut off)? as u32;
+    walk_triples(buf, off, df, f)
+}
+
+/// First 8 bytes (LE) of blake3 over a v2 list's header and triples.
+fn list_tag(tagged: &[u8]) -> u64 {
+    u64::from_le_bytes(blake3::hash(tagged).as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
+}
+
+fn list_tag_parts(header: &[u8], payload: &[u8]) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(header).update(payload);
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("blake3 is 32 bytes"))
+}
+
+/// `LEB128 df | LEB128 payload_len` for a v2 posting list.
+fn v2_list_header(df: u32, payload_len: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(10);
+    leb128_push(&mut head, u64::from(df));
+    leb128_push(&mut head, payload_len as u64);
+    head
+}
+
+fn v2_record_len(df: u32, payload_len: usize) -> u64 {
+    leb128_len(u64::from(df)) + leb128_len(payload_len as u64) + payload_len as u64 + 8
+}
+
+/// Append a whole v2 list (header, triples, tag) to `out`.
+#[cfg(test)]
+fn push_list_v2(out: &mut Vec<u8>, df: u32, payload: &[u8]) {
+    let start = out.len();
+    let head = v2_list_header(df, payload.len());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(payload);
+    let tag = list_tag(&out[start..]);
+    out.extend_from_slice(&tag.to_le_bytes());
+}
+
+/// A parsed v2 list before tag verification: `tagged` is `header || triples`
+/// and `tag` the 8-byte trailer.
+struct V2List<'a> {
+    df: u32,
+    triples: &'a [u8],
+    tagged: &'a [u8],
+    tag: &'a [u8],
+}
+
+impl V2List<'_> {
+    fn verified(&self) -> bool {
+        self.tag == list_tag(self.tagged).to_le_bytes().as_slice()
+    }
+}
+
+/// O(1) header/bounds read of a v2 list (no tag check, no triple walk).
+fn read_list_v2(buf: &[u8], off: usize) -> Option<V2List<'_>> {
+    let mut p = off;
+    let df = u32::try_from(leb128_read(buf, &mut p)?).ok()?;
+    let byte_len = usize::try_from(leb128_read(buf, &mut p)?).ok()?;
+    let end = p.checked_add(byte_len)?;
+    let tag_end = end.checked_add(8)?;
+    let tag = buf.get(end..tag_end)?;
+    let tagged = buf.get(off..end)?;
+    let triples = &buf[p..end];
+    Some(V2List { df, triples, tagged, tag })
+}
+
+/// Walk any version's intact list at `off` once; on a v1 list that fails
+/// mid-way `f` has seen its earlier postings (callers that accumulate into
+/// shared state must roll back on `None`).
+fn walk_any_list(v2: bool, buf: &[u8], off: usize, f: impl FnMut(u32, u32, u32)) -> Option<u32> {
+    if v2 {
+        let l = read_list_v2(buf, off)?;
+        if !l.verified() {
+            return None;
+        }
+        walk_triples(l.triples, 0, l.df, f)
+    } else {
+        walk_postings(buf, off, f)
+    }
+}
+
+#[cfg(test)]
+fn decode_any_list(v2: bool, buf: &[u8], off: usize) -> Option<(u32, Vec<(u32, u32, u32)>)> {
+    if v2 {
+        let l = read_list_v2(buf, off)?;
+        if !l.verified() {
+            return None;
+        }
+        decode_triples(l.triples, 0, l.df).map(|out| (l.df, out))
+    } else {
+        decode_postings(buf, off)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +503,7 @@ fn write_segment_file(path: &Path, body: impl FnOnce(&mut dyn Write) -> anyhow::
 /// The file up to its postings: header, term dictionary, postings length.
 fn write_head(out: &mut dyn Write, n_rows: u32, n_terms: u32, tot_body: u64, tot_head: u64, dict: &[u8], postings_len: u64) -> std::io::Result<()> {
     let avg = |tot: u64| if n_rows > 0 { tot / u64::from(n_rows) } else { 0 };
-    out.write_all(MAGIC)?;
+    out.write_all(MAGIC_V2)?;
     out.write_all(&n_rows.to_le_bytes())?;
     out.write_all(&n_terms.to_le_bytes())?;
     out.write_all(&((avg(tot_body) as f64) as u32).to_le_bytes())?;
@@ -406,18 +537,18 @@ fn write_table(out: &mut dyn Write, table: &HashMap<String, TermList>, lens: &[(
     let mut postings_len = 0u64;
     for (term, list) in &terms {
         dict.insert(term, postings_len).with_context(|| format!("fst insert '{term}'"))?;
-        postings_len += leb128_len(u64::from(list.df)) + list.bytes.len() as u64;
+        postings_len += v2_record_len(list.df, list.bytes.len());
     }
     let dict = dict.into_inner().map_err(|e| anyhow!("building bm25 term dictionary: {e}"))?;
     let tot_body: u64 = lens.iter().map(|l| u64::from(l.0)).sum();
     let tot_head: u64 = lens.iter().map(|l| u64::from(l.1)).sum();
     write_head(out, lens.len() as u32, terms.len() as u32, tot_body, tot_head, &dict, postings_len)?;
-    let mut df = Vec::with_capacity(5);
     for (_, list) in &terms {
-        df.clear();
-        leb128_push(&mut df, u64::from(list.df));
-        out.write_all(&df)?;
+        let head = v2_list_header(list.df, list.bytes.len());
+        let tag = list_tag_parts(&head, &list.bytes);
+        out.write_all(&head)?;
         out.write_all(&list.bytes)?;
+        out.write_all(&tag.to_le_bytes())?;
     }
     write_tail(out, lens.iter().copied())?;
     Ok(())
@@ -484,11 +615,10 @@ pub(crate) fn merge_segments(path: &Path, n_rows: u32, sources: &[(&ChunkBm25, R
         for &(src, off) in &found {
             let (seg, map) = &sources[src];
             let buf = seg.postings.as_ref();
-            // a damaged list contributes nothing
-            if walk_postings(buf, off as usize, |_, _, _| {}).is_none() {
-                continue;
-            }
-            walk_postings(buf, off as usize, |row, tf_body, tf_header| {
+            // a damaged list contributes nothing (undo any postings its walk pushed)
+            let saved_len = list.len();
+            let saved_order = in_order;
+            let walked = walk_any_list(seg.v2, buf, off as usize, |row, tf_body, tf_header| {
                 if row >= seg.n_rows {
                     return;
                 }
@@ -497,6 +627,10 @@ pub(crate) fn merge_segments(path: &Path, n_rows: u32, sources: &[(&ChunkBm25, R
                     list.push((new, tf_body, tf_header));
                 }
             });
+            if walked.is_none() {
+                list.truncate(saved_len);
+                in_order = saved_order;
+            }
         }
         if !in_order {
             list.sort_by_key(|p| p.0); // stable: repeats of a row keep their order
@@ -535,10 +669,11 @@ pub(crate) fn merge_segments(path: &Path, n_rows: u32, sources: &[(&ChunkBm25, R
         }
         dict.insert(term, postings.len()).with_context(|| format!("fst insert '{}'", String::from_utf8_lossy(term)))?;
         n_terms += 1;
-        let mut head = Vec::with_capacity(5);
-        leb128_push(&mut head, df);
+        let head = v2_list_header(df as u32, bytes.len());
+        let tag = list_tag_parts(&head, &bytes);
         postings.write(&head)?;
         postings.write(&bytes)?;
+        postings.write(&tag.to_le_bytes())?;
     }
     drop(terms);
     let dict = dict.into_inner().map_err(|e| anyhow!("building bm25 term dictionary: {e}"))?;
@@ -619,7 +754,14 @@ impl ChunkBm25 {
                 None => Bytes::Owned(bytes.to_vec()),
             }
         };
-        ensure!(take(&mut off, 8)? == MAGIC, "bad .cibm25 magic");
+        let magic = take(&mut off, 8)?;
+        let v2 = if magic == MAGIC_V2 {
+            true
+        } else if magic == MAGIC_V1 {
+            false
+        } else {
+            return Err(anyhow!("bad .cibm25 magic"));
+        };
         let n_rows = u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap());
         let _n_terms = u32::from_le_bytes(take(&mut off, 4)?.try_into().unwrap());
         let avg_body_len =
@@ -660,8 +802,10 @@ impl ChunkBm25 {
             avg_header_len,
             dict,
             postings,
+            v2,
             row_lens,
             tombstones,
+            df_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -696,10 +840,45 @@ impl ChunkBm25 {
         collect_top(acc, touched, 0, k)
     }
 
-    /// Document frequency of `term` in this segment (`None` when absent).
+    fn buf_ident(&self) -> (usize, usize) {
+        let b = self.postings.as_ref();
+        (b.as_ptr() as usize, b.len())
+    }
+
+    fn cached_df(&self, off: usize) -> Option<Option<u32>> {
+        let (ptr, len) = self.buf_ident();
+        let cache = self.df_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let e = cache.get(&off)?;
+        (e.ptr == ptr && e.len == len).then_some(e.df)
+    }
+
+    fn store_df(&self, off: usize, df: Option<u32>) {
+        let (ptr, len) = self.buf_ident();
+        let mut cache = self.df_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 100_000 && !cache.contains_key(&off) {
+            return; // bound per-segment cache memory
+        }
+        cache.insert(off, DfCacheEntry { ptr, len, df });
+    }
+
+    /// Document frequency of `term` in this segment (`None` when absent or
+    /// when its posting list is damaged). Reads the LEB128 df prefix: for
+    /// v2 lists the list's blake3 tag is verified once per segment (then
+    /// cached), for v1 lists the triples are walked once (then cached), so
+    /// repeat lookups are O(1) and still never trust a damaged list.
     pub fn term_df(&self, term: &str) -> Option<u32> {
-        let off = self.dict.get(term)?;
-        walk_postings(self.postings.as_ref(), off as usize, |_, _, _| {})
+        let off = self.dict.get(term)? as usize;
+        if let Some(cached) = self.cached_df(off) {
+            return cached;
+        }
+        let buf = self.postings.as_ref();
+        let df = if self.v2 {
+            read_list_v2(buf, off).filter(|l| l.verified()).map(|l| l.df)
+        } else {
+            walk_postings(buf, off, |_, _, _| {})
+        };
+        self.store_df(off, df);
+        df
     }
 
     /// Rows and average document length this segment contributes to
@@ -730,20 +909,88 @@ impl ChunkBm25 {
         acc: &mut Vec<f64>,
         touched: &mut Vec<u32>,
     ) {
-        let Some(off) = self.dict.get(term) else { return };
+        let Some(off) = self.dict.get(term).map(|o| o as usize) else { return };
         let postings = self.postings.as_ref();
-        // corrupt list: skip the term rather than fail the query. The list
-        // is checked whole first, so a damaged one scores none of its rows.
-        if walk_postings(postings, off as usize, |_, _, _| {}).is_none() {
-            return;
-        }
-        walk_postings(postings, off as usize, |row, tf_body, tf_header| {
-            if self.tombstones.contains(&row) || dead.contains(&row) {
-                return;
+        match self.cached_df(off) {
+            Some(Some(_)) => {
+                // Already verified intact on this exact buffer: one pass, no
+                // pre-walk and no tag re-check.
+                if self.v2 {
+                    if let Some(l) = read_list_v2(postings, off) {
+                        self.score_triples(l.triples, l.df, idf, avgdl, dead, acc, touched);
+                    }
+                } else {
+                    self.score_triples_v1(postings, off, idf, avgdl, dead, acc, touched);
+                }
             }
-            let Some(&(bl, hl)) = self.row_lens.get(row as usize) else {
-                return; // corrupt row id
-            };
+            Some(None) => {} // known-damaged list scores nothing
+            None => {
+                if self.v2 {
+                    // One tag hash proves the whole list intact before any row
+                    // is scored; then a single scoring pass.
+                    let Some(l) = read_list_v2(postings, off).filter(|l| l.verified()) else {
+                        self.store_df(off, None);
+                        return;
+                    };
+                    self.store_df(off, Some(l.df));
+                    self.score_triples(l.triples, l.df, idf, avgdl, dead, acc, touched);
+                } else {
+                    // v1 has no tag: validate and score in one pass, undoing
+                    // acc/touched on damage so a damaged list scores nothing.
+                    let touched_base = touched.len();
+                    let mut undo: Vec<(u32, f64)> = Vec::new();
+                    let res = walk_postings(postings, off, |row, tf_body, tf_header| {
+                        if self.tombstones.contains(&row) || dead.contains(&row) {
+                            return;
+                        }
+                        if self.row_lens.get(row as usize).is_none() {
+                            return;
+                        }
+                        undo.push((row, acc[row as usize]));
+                        self.score_row_into(idf, avgdl, dead, row, tf_body, tf_header, acc, touched);
+                    });
+                    match res {
+                        Some(df) => self.store_df(off, Some(df)),
+                        None => {
+                            for &(row, prev) in undo.iter().rev() {
+                                acc[row as usize] = prev;
+                            }
+                            touched.truncate(touched_base);
+                            self.store_df(off, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Direct scoring loop over a tag-verified v2 payload (no closure call,
+    /// tombstone/dead lookups skipped when the sets are empty). `df` and
+    /// `row` bounds are guaranteed by the verified tag.
+    #[inline]
+    fn score_triples(&self, triples: &[u8], df: u32, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, acc: &mut Vec<f64>, touched: &mut Vec<u32>) {
+        #[cfg(test)]
+        TRIPLES_WALKED.fetch_add(df as usize, std::sync::atomic::Ordering::Relaxed);
+        let lens = self.row_lens.as_slice();
+        let tombs = &self.tombstones;
+        let check_tombs = !tombs.is_empty();
+        let check_dead = !dead.is_empty();
+        let mut p = 0usize;
+        let mut row = 0u64;
+        for _ in 0..df {
+            let Some(delta) = leb128_read(triples, &mut p) else { break };
+            let Some(tf_body) = leb128_read(triples, &mut p).map(|v| v as u32) else { break };
+            let Some(tf_header) = leb128_read(triples, &mut p).map(|v| v as u32) else { break };
+            let Some(next_row) = row.checked_add(delta) else { break };
+            row = next_row;
+            let Ok(row) = u32::try_from(row) else { break };
+            if check_tombs && tombs.contains(&row) {
+                continue;
+            }
+            if check_dead && dead.contains(&row) {
+                continue;
+            }
+            let Some(&(bl, hl)) = lens.get(row as usize) else { continue };
             let dl = f64::from(bl) + f64::from(hl);
             let tfw = f64::from(tf_body) + HEADER_WEIGHT * f64::from(tf_header);
             let score = idf * tfw * (K1 + 1.0) / (tfw + K1 * (1.0 - B + B * dl / avgdl));
@@ -752,7 +999,61 @@ impl ChunkBm25 {
                 touched.push(row);
             }
             *slot += score;
-        });
+        }
+    }
+
+    /// Direct scoring loop over an already-validated v1 list (no pre-walk).
+    fn score_triples_v1(&self, buf: &[u8], off: usize, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, acc: &mut Vec<f64>, touched: &mut Vec<u32>) {
+        let mut p = off;
+        let Some(df) = leb128_read(buf, &mut p).map(|v| v as u32) else { return };
+        #[cfg(test)]
+        TRIPLES_WALKED.fetch_add(df as usize, std::sync::atomic::Ordering::Relaxed);
+        let lens = self.row_lens.as_slice();
+        let tombs = &self.tombstones;
+        let check_tombs = !tombs.is_empty();
+        let check_dead = !dead.is_empty();
+        let mut row = 0u64;
+        for _ in 0..df {
+            let Some(delta) = leb128_read(buf, &mut p) else { break };
+            let Some(tf_body) = leb128_read(buf, &mut p).map(|v| v as u32) else { break };
+            let Some(tf_header) = leb128_read(buf, &mut p).map(|v| v as u32) else { break };
+            let Some(next_row) = row.checked_add(delta) else { break };
+            row = next_row;
+            let Ok(row) = u32::try_from(row) else { break };
+            if check_tombs && tombs.contains(&row) {
+                continue;
+            }
+            if check_dead && dead.contains(&row) {
+                continue;
+            }
+            let Some(&(bl, hl)) = lens.get(row as usize) else { continue };
+            let dl = f64::from(bl) + f64::from(hl);
+            let tfw = f64::from(tf_body) + HEADER_WEIGHT * f64::from(tf_header);
+            let score = idf * tfw * (K1 + 1.0) / (tfw + K1 * (1.0 - B + B * dl / avgdl));
+            let slot = &mut acc[row as usize];
+            if *slot == 0.0 {
+                touched.push(row);
+            }
+            *slot += score;
+        }
+    }
+
+    #[inline]
+    fn score_row_into(&self, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, row: u32, tf_body: u32, tf_header: u32, acc: &mut [f64], touched: &mut Vec<u32>) {
+        if self.tombstones.contains(&row) || dead.contains(&row) {
+            return;
+        }
+        let Some(&(bl, hl)) = self.row_lens.get(row as usize) else {
+            return; // corrupt row id
+        };
+        let dl = f64::from(bl) + f64::from(hl);
+        let tfw = f64::from(tf_body) + HEADER_WEIGHT * f64::from(tf_header);
+        let score = idf * tfw * (K1 + 1.0) / (tfw + K1 * (1.0 - B + B * dl / avgdl));
+        let slot = &mut acc[row as usize];
+        if *slot == 0.0 {
+            touched.push(row);
+        }
+        *slot += score;
     }
 
     /// Tombstone every row matching `pred` (by row id — the same row ids as
@@ -1180,14 +1481,15 @@ pub(crate) mod reference {
         let mut fstb = fst::MapBuilder::memory();
         for (term, list) in &terms {
             let off = postings.len() as u64;
-            leb128_push(&mut postings, list.len() as u64); // df
+            let mut payload = Vec::new();
             let mut prev = 0u64;
             for &(row, tf_body, tf_header) in list {
-                leb128_push(&mut postings, u64::from(row) - prev);
+                leb128_push(&mut payload, u64::from(row) - prev);
                 prev = u64::from(row);
-                leb128_push(&mut postings, u64::from(tf_body));
-                leb128_push(&mut postings, u64::from(tf_header));
+                leb128_push(&mut payload, u64::from(tf_body));
+                leb128_push(&mut payload, u64::from(tf_header));
             }
+            push_list_v2(&mut postings, list.len() as u32, &payload);
             fstb.insert(term, off)
                 .with_context(|| format!("fst insert '{term}'"))?;
         }
@@ -1203,8 +1505,10 @@ pub(crate) mod reference {
             dict: fst::Map::new(Bytes::Owned(fst_bytes))
                 .map_err(|e| anyhow!("finalizing bm25 term dictionary: {e}"))?,
             postings: Bytes::Owned(postings),
+            v2: true,
             row_lens,
             tombstones: BTreeSet::new(),
+            df_cache: Mutex::new(HashMap::new()),
         };
         write_file(&idx)?;
         let side = crate::index::tomb_side_path(path);
@@ -1223,7 +1527,7 @@ pub(crate) mod reference {
         use fst::Streamer as _;
         while let Some((term, off)) = stream.next() {
             let term = String::from_utf8_lossy(term).into_owned();
-            let Some((_, postings)) = decode_postings(seg.postings.as_ref(), off as usize) else {
+            let Some((_, postings)) = decode_any_list(seg.v2, seg.postings.as_ref(), off as usize) else {
                 continue;
             };
             for (row, tf_body, tf_header) in postings {
@@ -1259,7 +1563,7 @@ pub(crate) mod reference {
         let mut out = Vec::with_capacity(
             44 + idx.postings.len() + idx.row_lens.len() * 3 + tombs.len(),
         );
-        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(MAGIC_V2);
         out.extend_from_slice(&idx.n_rows.to_le_bytes());
         out.extend_from_slice(&(idx.dict.len() as u32).to_le_bytes());
         out.extend_from_slice(&(idx.avg_body_len as u32).to_le_bytes());
@@ -1794,5 +2098,1007 @@ mod tests {
         let merged = ChunkBm25::open_path(&got_path).unwrap();
         assert_eq!(merged.term_df(term), Some(2), "the damaged list was carried");
         assert_eq!(extensions(dir), ["cibm25"], "a temp or scratch file was left");
+    }
+
+    // ---- format compatibility and old-scorer equivalence -------------------
+
+    /// The exact v1 writer that preceded `CIBM25 2`: `LEB128 df` followed by
+    /// `df` triples and magic `"CIBM25 1"`.
+    fn create_v1_path(path: &Path, rows: &[(String, String)]) -> anyhow::Result<()> {
+        use std::collections::BTreeMap;
+        let mut terms: BTreeMap<String, Vec<(u32, u32, u32)>> = BTreeMap::new();
+        let mut row_lens: Vec<(u16, u8)> = Vec::with_capacity(rows.len());
+        let (mut tot_body, mut tot_head) = (0u64, 0u64);
+        for (i, (header, body)) in rows.iter().enumerate() {
+            let row = i as u32;
+            let mut row_terms: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+            let (mut bl, mut hl) = (0u32, 0u32);
+            for t in tokenize(body) {
+                if t.term.contains(' ') {
+                    continue;
+                }
+                bl += 1;
+                row_terms.entry(t.term).or_default().0 += 1;
+            }
+            for t in tokenize(header) {
+                if t.term.contains(' ') {
+                    continue;
+                }
+                hl += 1;
+                row_terms.entry(t.term).or_default().1 += 1;
+            }
+            row_lens.push((bl.min(u16::MAX as u32) as u16, hl.min(u8::MAX as u32) as u8));
+            tot_body += u64::from(bl);
+            tot_head += u64::from(hl);
+            for (term, (b, h)) in row_terms {
+                terms.entry(term).or_default().push((row, b, h));
+            }
+        }
+        let n_rows = rows.len() as u32;
+        let avg = |tot: u64| if n_rows > 0 { tot / u64::from(n_rows) } else { 0 };
+        let avg_body = avg(tot_body) as u32;
+        let avg_head = avg(tot_head) as u32;
+
+        let mut postings = Vec::new();
+        let mut fstb = fst::MapBuilder::memory();
+        for (term, list) in &terms {
+            let off = postings.len() as u64;
+            leb128_push(&mut postings, list.len() as u64);
+            let mut prev = 0u64;
+            for &(row, b, h) in list {
+                leb128_push(&mut postings, u64::from(row) - prev);
+                prev = u64::from(row);
+                leb128_push(&mut postings, u64::from(b));
+                leb128_push(&mut postings, u64::from(h));
+            }
+            fstb.insert(term.as_str(), off)?;
+        }
+        let fst_bytes = fstb.into_inner()?;
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_V1);
+        out.extend_from_slice(&n_rows.to_le_bytes());
+        out.extend_from_slice(&(terms.len() as u32).to_le_bytes());
+        out.extend_from_slice(&avg_body.to_le_bytes());
+        out.extend_from_slice(&avg_head.to_le_bytes());
+        out.extend_from_slice(&(fst_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&fst_bytes);
+        out.extend_from_slice(&(postings.len() as u64).to_le_bytes());
+        out.extend_from_slice(&postings);
+        out.extend_from_slice(&((row_lens.len() * 3) as u64).to_le_bytes());
+        for (b, h) in &row_lens {
+            out.extend_from_slice(&b.to_le_bytes());
+            out.push(*h);
+        }
+        out.extend_from_slice(&8u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        fs::write(path, out)?;
+        Ok(())
+    }
+
+    /// Verbatim original `walk_postings` (independent of any refactor).
+    fn legacy_walk(buf: &[u8], mut off: usize, mut f: impl FnMut(u32, u32, u32)) -> Option<u32> {
+        let df = leb128_read(buf, &mut off)? as u32;
+        let mut row = 0u64;
+        for _ in 0..df {
+            row = row.checked_add(leb128_read(buf, &mut off)?)?;
+            let tf_body = leb128_read(buf, &mut off)? as u32;
+            let tf_header = leb128_read(buf, &mut off)? as u32;
+            f(u32::try_from(row).ok()?, tf_body, tf_header);
+        }
+        Some(df)
+    }
+
+    /// Original `term_df` on a v1 segment.
+    fn legacy_term_df_v1(seg: &ChunkBm25, term: &str) -> Option<u32> {
+        let off = seg.dict.get(term)?;
+        legacy_walk(seg.postings.as_ref(), off as usize, |_, _, _| {})
+    }
+
+    /// Original three-walk `score_into_excluding` on a v1 segment (full
+    /// validation walk, then scoring walk; nothing scored on damage).
+    fn legacy_score_into_excluding_v1(seg: &ChunkBm25, term: &str, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, acc: &mut Vec<f64>, touched: &mut Vec<u32>) {
+        let Some(off) = seg.dict.get(term) else { return };
+        let postings = seg.postings.as_ref();
+        if legacy_walk(postings, off as usize, |_, _, _| {}).is_none() {
+            return;
+        }
+        legacy_walk(postings, off as usize, |row, tf_body, tf_header| {
+            if seg.tombstones.contains(&row) || dead.contains(&row) {
+                return;
+            }
+            let Some(&(bl, hl)) = seg.row_lens.get(row as usize) else {
+                return;
+            };
+            let dl = f64::from(bl) + f64::from(hl);
+            let tfw = f64::from(tf_body) + 3.0 * f64::from(tf_header);
+            let score = idf * tfw * 2.0 / (tfw + 1.0 * (1.0 - 0.35 + 0.35 * dl / avgdl));
+            let slot = &mut acc[row as usize];
+            if *slot == 0.0 {
+                touched.push(row);
+            }
+            *slot += score;
+        });
+    }
+
+    fn legacy_search_v1(seg: &ChunkBm25, query: &str, k: usize) -> Vec<(u32, f32)> {
+        if k == 0 || seg.n_rows == 0 || seg.is_empty() {
+            return Vec::new();
+        }
+        let terms = query_terms(query);
+        let n = f64::from(seg.n_rows);
+        let hub_df = (HUB_DF_FRAC * n).floor() as u64;
+        let avgdl = (seg.avg_body_len + seg.avg_header_len).max(1.0);
+        let mut acc: Vec<f64> = vec![0.0; seg.n_rows as usize];
+        let mut touched: Vec<u32> = Vec::new();
+        for term in &terms {
+            let Some(df) = legacy_term_df_v1(seg, term) else { continue };
+            if u64::from(df) > hub_df {
+                continue;
+            }
+            let idf = (1.0 + (n - f64::from(df) + 0.5) / (f64::from(df) + 0.5)).ln();
+            legacy_score_into_excluding_v1(seg, term, idf, avgdl, &BTreeSet::new(), &mut acc, &mut touched);
+        }
+        collect_top(acc, touched, 0, k)
+    }
+
+    /// Independent decode of one logical list for the reference oracles:
+    /// `(df, postings)` iff the list is intact, `None` otherwise.
+    fn oracle_decode_list(seg: &ChunkBm25, off: usize) -> Option<(u32, Vec<(u32, u32, u32)>)> {
+        let buf = seg.postings.as_ref();
+        if !seg.v2 {
+            let mut p = off;
+            let df = leb128_read(buf, &mut p)? as u32;
+            let mut out = Vec::new();
+            let mut row = 0u64;
+            for _ in 0..df {
+                row = row.checked_add(leb128_read(buf, &mut p)?)?;
+                let b = leb128_read(buf, &mut p)? as u32;
+                let h = leb128_read(buf, &mut p)? as u32;
+                out.push((u32::try_from(row).ok()?, b, h));
+            }
+            return Some((df, out));
+        }
+        let mut p = off;
+        let df = u32::try_from(leb128_read(buf, &mut p)?).ok()?;
+        let blen = usize::try_from(leb128_read(buf, &mut p)?).ok()?;
+        let end = p.checked_add(blen)?;
+        let tag_slice = buf.get(end..end + 8)?;
+        let covered = buf.get(off..end)?;
+        let expected = u64::from_le_bytes(blake3::hash(covered).as_bytes()[..8].try_into().unwrap());
+        if u64::from_le_bytes(tag_slice.try_into().ok()?) != expected {
+            return None;
+        }
+        let triples = &buf[p..end];
+        let mut tp = 0usize;
+        let mut out = Vec::new();
+        let mut row = 0u64;
+        for _ in 0..df {
+            row = row.checked_add(leb128_read(triples, &mut tp)?)?;
+            let b = leb128_read(triples, &mut tp)? as u32;
+            let h = leb128_read(triples, &mut tp)? as u32;
+            out.push((u32::try_from(row).ok()?, b, h));
+        }
+        if tp != triples.len() {
+            return None; // trailing garbage beyond the df triples
+        }
+        Some((df, out))
+    }
+
+    fn oracle_term_df(seg: &ChunkBm25, term: &str) -> Option<u32> {
+        let off = seg.dict.get(term)? as usize;
+        oracle_decode_list(seg, off).map(|(df, _)| df)
+    }
+
+    fn oracle_score_seg(seg: &ChunkBm25, term: &str, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, acc: &mut Vec<f64>, touched: &mut Vec<u32>) {
+        let Some(off) = seg.dict.get(term).map(|o| o as usize) else { return };
+        let Some((_, list)) = oracle_decode_list(seg, off) else { return };
+        for (row, tf_body, tf_header) in list {
+            if seg.tombstones.contains(&row) || dead.contains(&row) {
+                continue;
+            }
+            let Some(&(bl, hl)) = seg.row_lens.get(row as usize) else { continue };
+            let dl = f64::from(bl) + f64::from(hl);
+            let tfw = f64::from(tf_body) + HEADER_WEIGHT * f64::from(tf_header);
+            let score = idf * tfw * (K1 + 1.0) / (tfw + K1 * (1.0 - B + B * dl / avgdl));
+            let slot = &mut acc[row as usize];
+            if *slot == 0.0 {
+                touched.push(row);
+            }
+            *slot += score;
+        }
+    }
+
+    fn oracle_search(seg: &ChunkBm25, query: &str, k: usize) -> Vec<(u32, f32)> {
+        if k == 0 || seg.n_rows == 0 || seg.is_empty() {
+            return Vec::new();
+        }
+        let terms = query_terms(query);
+        let n = f64::from(seg.n_rows);
+        let hub_df = (HUB_DF_FRAC * n).floor() as u64;
+        let avgdl = (seg.avg_body_len + seg.avg_header_len).max(1.0);
+        let mut acc: Vec<f64> = vec![0.0; seg.n_rows as usize];
+        let mut touched: Vec<u32> = Vec::new();
+        for term in &terms {
+            let Some(df) = oracle_term_df(seg, term) else { continue };
+            if u64::from(df) > hub_df {
+                continue;
+            }
+            oracle_score_seg(seg, term, idf(n, df), avgdl, &BTreeSet::new(), &mut acc, &mut touched);
+        }
+        collect_top(acc, touched, 0, k)
+    }
+
+    /// Open a `Bm25Set` without registering mmaps in the process-global
+    /// `OPEN_SEGMENTS` cache (so the test can rewrite files on Windows).
+    fn open_set_uncached(paths: &[PathBuf]) -> Bm25Set {
+        let mut segs = Vec::new();
+        let mut stamps = Vec::new();
+        let mut tombs = Vec::new();
+        for p in paths {
+            let seg = std::sync::Arc::new(ChunkBm25::open_path(p).unwrap());
+            stamps.push(file_stamp(p));
+            let mut t = seg.tombstones().clone();
+            t.extend(crate::index::read_tomb_side(p));
+            tombs.push(t);
+            segs.push(seg);
+        }
+        let mut offsets = Vec::new();
+        let mut acc = 0u32;
+        for s in &segs {
+            offsets.push(acc);
+            acc += s.n_rows;
+        }
+        Bm25Set { segs, stamps, tombs, offsets }
+    }
+
+    fn oracle_set_search(set: &Bm25Set, query: &str, k: usize, keep: &dyn Fn(u32) -> bool) -> Vec<(u32, f32)> {
+        if k == 0 || set.is_empty() {
+            return Vec::new();
+        }
+        let terms = query_terms(query);
+        let (mut n_total, mut len_total) = (0u64, 0f64);
+        for s in &set.segs {
+            let (n, l) = s.length_stats();
+            n_total += n;
+            len_total += l;
+        }
+        let n = n_total as f64;
+        let hub_df = (HUB_DF_FRAC * n).floor() as u64;
+        let avgdl = if n_total > 0 { (len_total / n).max(1.0) } else { 1.0 };
+        let mut out: Vec<(u32, f32)> = Vec::new();
+        let mut accs: Vec<(Vec<f64>, Vec<u32>)> = set.segs.iter().map(|s| (vec![0.0; s.raw_len()], Vec::new())).collect();
+        for term in &terms {
+            let df: u64 = set.segs.iter().filter_map(|s| oracle_term_df(s, term)).map(u64::from).sum();
+            if df == 0 || df > hub_df {
+                continue;
+            }
+            let idf = idf(n, df.min(u32::MAX as u64) as u32);
+            for (i, s) in set.segs.iter().enumerate() {
+                let (acc, touched) = &mut accs[i];
+                oracle_score_seg(s, term, idf, avgdl, &set.tombs[i], acc, touched);
+            }
+        }
+        for (i, (acc, touched)) in accs.into_iter().enumerate() {
+            out.extend(collect_top_where(acc, touched, set.offsets[i], k, keep));
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        out.truncate(k);
+        out
+    }
+
+    fn seg_with_postings(base: &ChunkBm25, postings: Vec<u8>) -> ChunkBm25 {
+        ChunkBm25 {
+            path: base.path.clone(),
+            n_rows: base.n_rows,
+            avg_body_len: base.avg_body_len,
+            avg_header_len: base.avg_header_len,
+            dict: fst::Map::new(Bytes::Owned(base.dict.as_fst().as_bytes().to_vec())).unwrap(),
+            postings: Bytes::Owned(postings),
+            v2: base.v2,
+            row_lens: base.row_lens.clone(),
+            tombstones: base.tombstones.clone(),
+            df_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn assert_same_scoring(got: (Vec<f64>, Vec<u32>), want: (Vec<f64>, Vec<u32>), what: &str) {
+        let got_bits: Vec<u64> = got.0.iter().map(|v| v.to_bits()).collect();
+        let want_bits: Vec<u64> = want.0.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got.1, want.1, "touched mismatch: {what}");
+        assert_eq!(got_bits, want_bits, "acc mismatch: {what}");
+    }
+
+    fn run_both_scores(seg: &ChunkBm25, term: &str, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, base_acc: &[f64], base_touched: &[u32]) -> (Vec<f64>, Vec<u32>) {
+        let mut acc = base_acc.to_vec();
+        let mut touched = base_touched.to_vec();
+        seg.score_into_excluding(term, idf, avgdl, dead, &mut acc, &mut touched);
+        (acc, touched)
+    }
+
+    fn run_legacy_scores(seg: &ChunkBm25, term: &str, idf: f64, avgdl: f64, dead: &BTreeSet<u32>, base_acc: &[f64], base_touched: &[u32]) -> (Vec<f64>, Vec<u32>) {
+        let mut acc = base_acc.to_vec();
+        let mut touched = base_touched.to_vec();
+        legacy_score_into_excluding_v1(seg, term, idf, avgdl, dead, &mut acc, &mut touched);
+        (acc, touched)
+    }
+
+    fn term_bounds_v1(seg: &ChunkBm25, term: &str) -> (usize, usize) {
+        let off = seg.dict.get(term).unwrap() as usize;
+        let mut p = off;
+        let df = leb128_read(seg.postings.as_ref(), &mut p).unwrap();
+        let mut count = 0u64;
+        legacy_walk(seg.postings.as_ref(), off, |_, _, _| count += 1).unwrap();
+        assert_eq!(count, df);
+        // end offset: walk triples counting bytes
+        let mut q = p;
+        for _ in 0..df {
+            leb128_read(seg.postings.as_ref(), &mut q).unwrap();
+            leb128_read(seg.postings.as_ref(), &mut q).unwrap();
+            leb128_read(seg.postings.as_ref(), &mut q).unwrap();
+        }
+        (off, q)
+    }
+
+    /// Old v1 segments: healthy and damaged lists behave bit-for-bit like
+    /// the original three-walk implementation (df, scoring, tombstones,
+    /// pre-existing accumulators, rollback mid-list, cache warm/cold).
+    #[test]
+    fn v1_segments_match_original_scorer_across_damages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut data = Vec::new();
+        for i in 0..120usize {
+            let body = if i % 4 != 3 {
+                format!("dmgterm shared alpha{} {}", i % 9, "tok ".repeat(1 + i % 5))
+            } else {
+                format!("alpha{} beta gamma", i % 7)
+            };
+            data.push((format!("src/f{}.rs > fn f{}", i % 5, i), body));
+        }
+        let path = tmp.path().join("v1.cibm25");
+        create_v1_path(&path, &data).unwrap();
+        let mut base = ChunkBm25::open_path(&path).unwrap();
+        assert!(!base.v2);
+        assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC_V1);
+        assert_eq!(base.delete_where(|r| r % 19 == 0), 7);
+
+        for q in ["dmgterm", "dmgterm alpha3", "alpha1 shared", "dmgterm", "the dmgterm"] {
+            for k in [0usize, 1, 5, 40, 500] {
+                assert_eq!(base.search(q, k), legacy_search_v1(&base, q, k), "q={q} k={k}");
+            }
+        }
+
+        let (off, end) = term_bounds_v1(&base, "dmgterm");
+        let whole = base.postings.as_ref().to_vec();
+        let dead: BTreeSet<u32> = (0..120u32).filter(|r| r % 11 == 3).collect();
+
+        // Every truncation point of the list, with non-empty pre-existing
+        // acc and touched (including overlapping rows) and external dead.
+        for cut in (off + 1)..end {
+            let seg = seg_with_postings(&base, whole[..cut].to_vec());
+            assert_eq!(seg.term_df("dmgterm"), legacy_term_df_v1(&seg, "dmgterm"), "cut {cut}");
+            for _ in 0..2 {
+                let mut acc = base_acc(&base);
+                let mut touched = vec![5u32, 17, 2];
+                legacy_score_into_excluding_v1(&seg, "alpha3", 0.6, 11.0, &dead, &mut acc, &mut touched);
+                let mut want_acc = acc.clone();
+                let mut want_touched = touched.clone();
+                legacy_score_into_excluding_v1(&seg, "dmgterm", 0.73, 11.0, &dead, &mut want_acc, &mut want_touched);
+                let mut got_acc = acc.clone();
+                let mut got_touched = touched.clone();
+                seg.score_into_excluding("dmgterm", 0.73, 11.0, &dead, &mut got_acc, &mut got_touched);
+                assert_same_scoring((got_acc, got_touched), (want_acc, want_touched), &format!("cut {cut}"));
+            }
+        }
+
+        // Single-byte corruptions at every byte of the list under 3 masks.
+        for pos in off..end {
+            for mask in [0x01u8, 0x80, 0xFF] {
+                let mut bytes = whole.clone();
+                bytes[pos] ^= mask;
+                let seg = seg_with_postings(&base, bytes);
+                let want_df = legacy_term_df_v1(&seg, "dmgterm");
+                assert_eq!(seg.term_df("dmgterm"), want_df, "flip at {pos} mask {mask}");
+                for _ in 0..2 {
+                    let mut want_acc = vec![0.25; base.raw_len()];
+                    let mut want_touched = Vec::new();
+                    legacy_score_into_excluding_v1(&seg, "alpha3", 0.5, 11.0, &dead, &mut want_acc, &mut want_touched);
+                    legacy_score_into_excluding_v1(&seg, "dmgterm", 0.83, 11.0, &dead, &mut want_acc, &mut want_touched);
+                    let mut got_acc = vec![0.25; base.raw_len()];
+                    let mut got_touched = Vec::new();
+                    seg.score_into_excluding("alpha3", 0.5, 11.0, &dead, &mut got_acc, &mut got_touched);
+                    seg.score_into_excluding("dmgterm", 0.83, 11.0, &dead, &mut got_acc, &mut got_touched);
+                    assert_same_scoring((got_acc, got_touched), (want_acc, want_touched), &format!("flip {pos} {mask}"));
+                }
+            }
+        }
+
+        // Crafted LEB128/row overflows and over-declared df that would score
+        // partially without rollback.
+        let enc = |vals: &[(u64, u32, u32)], df: u64| {
+            let mut b = Vec::new();
+            leb128_push(&mut b, df);
+            for &(d, tb, th) in vals {
+                leb128_push(&mut b, d);
+                leb128_push(&mut b, u64::from(tb));
+                leb128_push(&mut b, u64::from(th));
+            }
+            b
+        };
+        let mut pathological = Vec::new();
+        pathological.push(enc(&[(0, 1, 0), (u64::from(u32::MAX) + 1, 1, 1)], 2)); // row > u32::MAX on 2nd item
+        pathological.push(enc(&[(u64::MAX, 1, 0), (1, 1, 1)], 2)); // u64 row delta overflow on 2nd item
+        pathological.push(enc(&[(3, 2, 0), (4, 1, 1), (2, 1, 0)], 12)); // df over-declared: hits buffer end after valid rows
+        let mut bad_leb = vec![0x04u8]; // df = 4, unterminated row delta LEB128
+        bad_leb.extend_from_slice(&[0x80; 12]);
+        pathological.push(bad_leb);
+
+        for (idx, bytes) in pathological.iter().enumerate() {
+            let mut full = whole[..off].to_vec();
+            full.extend_from_slice(bytes); // placed at `off`, buffer ends with the list
+            let seg = seg_with_postings(&base, full);
+            assert_eq!(seg.term_df("dmgterm"), None, "crafted {idx}");
+            assert_eq!(legacy_term_df_v1(&seg, "dmgterm"), None, "legacy crafted {idx}");
+            for _ in 0..2 {
+                assert_same_scoring(
+                    run_both_scores(&seg, "dmgterm", 0.9, 12.0, &dead, &[0.3; 120], &[0, 1, 2, 3]),
+                    run_legacy_scores(&seg, "dmgterm", 0.9, 12.0, &dead, &[0.3; 120], &[0, 1, 2, 3]),
+                    &format!("crafted {idx}"),
+                );
+            }
+        }
+    }
+
+    fn base_acc(seg: &ChunkBm25) -> Vec<f64> {
+        (0..seg.raw_len()).map(|r| if r % 7 == 0 { 0.0 } else { 0.125 * (r % 5) as f64 }).collect()
+    }
+
+    /// Caching must never go stale when the in-memory postings buffer is
+    /// swapped after a `Some` or a `None` result was cached.
+    #[test]
+    fn postings_replacement_invalidates_df_cache_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = rows(&[("a.rs", "alpha beta"), ("b.rs", "alpha gamma"), ("c.rs", "delta")]);
+        let path = tmp.path().join("t.cibm25");
+        ChunkBm25::create_path(&path, &data).unwrap();
+        let mut idx = ChunkBm25::open_path(&path).unwrap();
+        let whole = idx.postings.as_ref().to_vec();
+        assert_eq!(idx.term_df("alpha"), Some(2));
+        assert!(idx.cached_df(idx.dict.get("alpha").unwrap() as usize).is_some());
+
+        // Healthy -> truncated, with different length AND old Vec kept alive.
+        let mut cut_end = idx.dict.get("alpha").unwrap() as usize;
+        leb128_read(&whole, &mut cut_end).unwrap();
+        cut_end += 1; // inside first triple / header
+        let keep_old = idx.postings.clone();
+        idx.postings = Bytes::Owned(whole[..cut_end].to_vec());
+        assert_eq!(idx.term_df("alpha"), None);
+
+        // Damaged (cached None) -> healthy replacement.
+        idx.postings = Bytes::Owned(whole.clone());
+        assert_eq!(idx.term_df("alpha"), Some(2));
+        let mut acc = vec![0.0; 3];
+        let mut touched = Vec::new();
+        idx.score_into("alpha", 1.0, 2.0, &mut acc, &mut touched);
+        assert_eq!(touched, [0, 1]);
+        drop(keep_old);
+    }
+
+    /// v2 lists: healthy scores/df equal the v1 twin; any corruption of
+    /// header, payload or tag is rejected with zero effect on acc/touched
+    /// and no triples walked.
+    #[test]
+    fn v2_lists_match_v1_twin_and_reject_damage_cleanly() {
+        use fst::Streamer as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut data = Vec::new();
+        for i in 0..150usize {
+            let body = if i % 3 != 2 {
+                format!("dmgterm word{} shared {}", i % 11, "body ".repeat(1 + i % 4))
+            } else {
+                format!("other{} filler", i % 5)
+            };
+            data.push((format!("dir/mod{}.rs fn {}", i % 6, i), body));
+        }
+        let v1_path = tmp.path().join("twin1.cibm25");
+        let v2_path = tmp.path().join("twin2.cibm25");
+        create_v1_path(&v1_path, &data).unwrap();
+        ChunkBm25::create_path(&v2_path, &data).unwrap();
+        let mut v1 = ChunkBm25::open_path(&v1_path).unwrap();
+        let mut v2 = ChunkBm25::open_path(&v2_path).unwrap();
+        assert_eq!(&fs::read(&v2_path).unwrap()[..8], MAGIC_V2);
+        assert!(v2.v2);
+        v1.delete_where(|r| r % 23 == 1);
+        v2.delete_where(|r| r % 23 == 1);
+
+        let mut stream = v2.dict.stream();
+        while let Some((term, _)) = stream.next() {
+            let term = std::str::from_utf8(term).unwrap();
+            assert_eq!(v2.term_df(term), v1.term_df(term), "df of {term}");
+            assert_eq!(oracle_term_df(&v2, term), v1.term_df(term), "oracle df of {term}");
+        }
+        for q in ["dmgterm", "dmgterm word3", "word1 word2 shared", "shared word9"] {
+            for k in [0usize, 3, 20, 500] {
+                assert_eq!(v2.search(q, k), legacy_search_v1(&v1, q, k), "q={q} k={k}");
+            }
+        }
+
+        let off = v2.dict.get("dmgterm").unwrap() as usize;
+        let buf = v2.postings.as_ref();
+        let mut p = off;
+        leb128_read(buf, &mut p).unwrap(); // df
+        let blen = leb128_read(buf, &mut p).unwrap() as usize;
+        let payload_start = p;
+        let payload_end = payload_start + blen;
+        let record_end = payload_end + 8;
+
+        let mut damaged: Vec<(String, Vec<u8>)> = Vec::new();
+        // Flips across header, payload and tag (sampled payload positions).
+        let mut positions = vec![off, payload_start - 1, payload_end, record_end - 1];
+        positions.extend((payload_start..payload_end).step_by((blen / 40).max(1)));
+        for pos in positions {
+            for mask in [0x01u8, 0x80] {
+                let mut b = v2.postings.as_ref().to_vec();
+                b[pos] ^= mask;
+                damaged.push((format!("flip {pos} {mask}"), b));
+            }
+        }
+        for cut in [off + 1, payload_start, payload_start + blen / 3, payload_end - 1, payload_end, payload_end + 4] {
+            damaged.push((format!("truncated at {cut}"), v2.postings.as_ref()[..cut].to_vec()));
+        }
+        // Zeroed payload (in v1 zero deltas can slip through LEB128 checks).
+        let mut zeroed = v2.postings.as_ref().to_vec();
+        for b in &mut zeroed[payload_start..payload_end] {
+            *b = 0;
+        }
+        damaged.push(("zeroed payload".into(), zeroed));
+
+        let dead: BTreeSet<u32> = [0u32, 4, 9].into_iter().collect();
+        let baseline_acc = base_acc(&v2);
+        for (name, bytes) in &damaged {
+            let seg = seg_with_postings(&v2, bytes.clone());
+            TRIPLES_WALKED.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(seg.term_df("dmgterm"), None, "{name} term_df");
+            assert_eq!(oracle_term_df(&seg, "dmgterm"), None, "{name} oracle df");
+            for _ in 0..2 {
+                let mut acc = baseline_acc.clone();
+                let mut touched = vec![3u32, 7, 30];
+                seg.score_into_excluding("dmgterm", 0.8, 10.0, &dead, &mut acc, &mut touched);
+                assert_eq!(acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), baseline_acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{name} acc changed");
+                assert_eq!(touched, vec![3, 7, 30], "{name} touched changed");
+            }
+            assert_eq!(TRIPLES_WALKED.load(std::sync::atomic::Ordering::Relaxed), 0, "{name}: damaged v2 list should walk 0 triples");
+            // Other terms still score, and search skips only the damaged term.
+            for q in ["dmgterm", "dmgterm word3", "dmgterm shared word1"] {
+                for k in [5usize, 50] {
+                    assert_eq!(seg.search(q, k), oracle_search(&seg, q, k), "{name} search {q}");
+                }
+            }
+        }
+        // Reaching into score_into without term_df first (cold cache miss).
+        for (name, bytes) in &damaged {
+            let seg = seg_with_postings(&v2, bytes.clone());
+            let got = run_both_scores(&seg, "dmgterm", 0.8, 10.0, &dead, &baseline_acc, &[1, 2]);
+            let got_bits: Vec<u64> = got.0.iter().map(|v| v.to_bits()).collect();
+            let want_bits: Vec<u64> = baseline_acc.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got_bits, want_bits, "{name} cold acc");
+            assert_eq!(got.1, vec![1, 2], "{name} cold touched");
+        }
+    }
+
+    /// Bm25Set mixing v1 and v2 segments: global df/N/avgdl, hub cuts, dead
+    /// rows from side files, and global statistics under damaged lists in
+    /// some segments.
+    #[test]
+    fn mixed_v1_v2_bm25set_preserves_global_stats_and_damage_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut expected_paths = Vec::new();
+        for (s, n) in [(0usize, 60usize), (1, 75), (2, 90), (3, 45)] {
+            let mut data = Vec::new();
+            for i in 0..n {
+                let body = match i % 5 {
+                    0 | 1 => format!("sharedterm hubby extra{} ", s * 3 + i % 7),
+                    2 => format!("hubby local{} ", i % 13),
+                    _ => format!("local{} term{} ", i % 17, (i * s + 3) % 19),
+                };
+                data.push((format!("seg{s}/p{}.rs", i % 11), body));
+            }
+            let p = if s == 0 { dir.join("m.cibm25") } else { dir.join(format!("m.d{s:04}.cibm25")) };
+            if s % 2 == 0 {
+                create_v1_path(&p, &data).unwrap();
+            } else {
+                ChunkBm25::create_path(&p, &data).unwrap();
+            }
+            expected_paths.push(p);
+        }
+        assert_eq!(segment_paths(dir, "m"), expected_paths);
+
+        // Exercise the public cached opener too, on copies in another
+        // directory so OPEN_SEGMENTS never holds mmaps of the files below.
+        let pub_dir = dir.join("public");
+        fs::create_dir_all(&pub_dir).unwrap();
+        for p in &expected_paths {
+            fs::copy(p, pub_dir.join(p.file_name().unwrap())).unwrap();
+        }
+        let mut pub_set = Bm25Set::open(&pub_dir, "m").unwrap().unwrap();
+        let want_deleted = (0..pub_set.raw_len() as u32).filter(|r| r % 13 == 5 || r % 29 == 0).count() as u64;
+        assert_eq!(pub_set.delete_where(|g| g % 13 == 5 || g % 29 == 0), want_deleted);
+        pub_set.save_tombstones().unwrap();
+        drop(pub_set);
+
+        let set = open_set_uncached(&expected_paths);
+
+        for q in ["sharedterm", "hubby", "sharedterm local3", "extra4 term5", "sharedterm hubby term11", ""] {
+            for k in [0usize, 5, 25, 500] {
+                let keep = |g: u32| g % 4 != 1;
+                assert_eq!(set.search(q, k), oracle_set_search(&set, q, k, &|_| true), "q={q} k={k}");
+                assert_eq!(set.search_where(q, k, &keep), oracle_set_search(&set, q, k, &keep), "scoped q={q} k={k}");
+            }
+        }
+        assert!(set.search("hubby", 10).is_empty(), "global hub cut kept");
+
+        drop(set);
+
+        // Damage sharedterm's list on disk in segments 1 (v2) and 2 (v1),
+        // leaving other segments healthy: global df must come only from
+        // intact segments (a leaked prefix df from damaged lists would
+        // change idf for all surviving matches).
+        for (s, term) in [(1usize, "sharedterm"), (2usize, "sharedterm")] {
+            let p = &expected_paths[s];
+            let mut bytes = fs::read(p).unwrap();
+            let seg = ChunkBm25::open_path(p).unwrap();
+            let off = seg.dict.get(term).unwrap() as usize;
+            let fst_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+            let postings_at = 32 + fst_len + 8;
+            if seg.v2 {
+                // flip a byte deep in the payload, leaving the prefix df intact
+                let mut q = off;
+                leb128_read(&bytes[postings_at..], &mut q).unwrap();
+                leb128_read(&bytes[postings_at..], &mut q).unwrap();
+                bytes[postings_at + q + 2] ^= 0x01;
+            } else {
+                // overwrite interior bytes with 0x80 so LEB128 decodes run
+                // on under the legacy walk's exact corruption rules
+                for b in &mut bytes[postings_at + off + 3..postings_at + off + 12] {
+                    *b = 0x80;
+                }
+            }
+            drop(seg);
+            fs::write(p, bytes).unwrap();
+        }
+        let damaged_set = open_set_uncached(&expected_paths);
+        assert_eq!(damaged_set.segments()[1].term_df("sharedterm"), None);
+        assert!(damaged_set.segments()[0].term_df("sharedterm").is_some());
+        assert!(damaged_set.segments()[3].term_df("sharedterm").is_some());
+        for q in ["sharedterm", "sharedterm term5", "hubby sharedterm"] {
+            for k in [10usize, 100] {
+                assert_eq!(damaged_set.search(q, k), oracle_set_search(&damaged_set, q, k, &|_| true), "damaged set q={q} k={k}");
+            }
+        }
+    }
+
+    /// Merge mixed v1/v2 inputs including lists damaged mid-walk (partial
+    /// pushes must not leak into the merged segment).
+    #[test]
+    fn merge_handles_mixed_versions_and_mid_list_damage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut segs = Vec::new();
+        for i in 0..4usize {
+            let data = generated_rows(180, 400 + i as u64);
+            let p = dir.join(format!("in{i}.cibm25"));
+            if i % 2 == 0 {
+                create_v1_path(&p, &data).unwrap();
+            } else {
+                ChunkBm25::create_path(&p, &data).unwrap();
+            }
+            segs.push(ChunkBm25::open_path(&p).unwrap());
+        }
+        // Damage in0 (v1) mid-list by overwriting interior bytes with 0x80
+        // (unterminated LEB128 after a few valid triples) and in1 (v2) tag.
+        // Compute edits while mapped, write after unmapping (Windows).
+        let mut writes = Vec::new();
+        for (s, fill) in [(0usize, 0x80u8), (1usize, 0xFFu8)] {
+            let p = dir.join(format!("in{s}.cibm25"));
+            let bytes = fs::read(&p).unwrap();
+            let mut off_opt = segs[s].dict.get("w1");
+            if off_opt.is_none() {
+                let mut st = segs[s].dict.stream();
+                use fst::Streamer as _;
+                off_opt = st.next().map(|(_, o)| o);
+            }
+            if let Some(off) = off_opt.map(|o| o as usize) {
+                let mut bytes = bytes;
+                let fst_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+                let at = postings_at_for(&bytes, fst_len) + off;
+                let span = if segs[s].v2 { (at + 14)..(at + 18) } else { (at + 5)..(at + 14) };
+                for b in &mut bytes[span] {
+                    *b = fill;
+                }
+                writes.push((p, bytes));
+            }
+        }
+        drop(segs);
+        for (p, bytes) in writes {
+            fs::write(&p, bytes).unwrap();
+        }
+        let segs: Vec<ChunkBm25> = (0..4).map(|i| ChunkBm25::open_path(&dir.join(format!("in{i}.cibm25"))).unwrap()).collect();
+        let order: Vec<(usize, u32)> = segs.iter().enumerate().flat_map(|(s, seg)| (0..seg.raw_len() as u32).map(move |r| (s, r))).collect();
+        let (want, got) = (dir.join("want.cibm25"), dir.join("got.cibm25"));
+        reference_merge(&want, &segs, &order, &|_, _| false);
+        streamed_merge(&got, &segs, &order, &|_, _| false);
+        assert_eq!(fs::read(&got).unwrap(), fs::read(&want).unwrap(), "mixed damaged merge differs");
+    }
+
+    fn postings_at_for(bytes: &[u8], fst_len: usize) -> usize {
+        let _ = bytes;
+        32 + fst_len + 8
+    }
+
+    /// Pass-count hooks: scoring a cached healthy list is ONE pass of df
+    /// triples, and warm `term_df` decodes ZERO triples.
+    #[test]
+    fn long_list_scoring_is_one_pass_and_term_df_is_o1() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut data = Vec::with_capacity(40_000);
+        for i in 0..40_000usize {
+            let body = if i % 3 == 0 { "auditterm other body text" } else { "filler other body text" };
+            data.push((format!("src/p{}.rs", i % 100), body.to_string()));
+        }
+        let v2_path = tmp.path().join("v2.cibm25");
+        let v1_path = tmp.path().join("v1.cibm25");
+        ChunkBm25::create_path(&v2_path, &data).unwrap();
+        create_v1_path(&v1_path, &data).unwrap();
+        let v2 = ChunkBm25::open_path(&v2_path).unwrap();
+        let v1 = ChunkBm25::open_path(&v1_path).unwrap();
+        assert_eq!(v2.term_df("auditterm"), Some(13_334));
+        assert_eq!(v1.term_df("auditterm"), Some(13_334));
+
+        // Warm v2 score_into calls use one walk each; use a fresh segment
+        // (v2 already cached `term_df` above) for the cold measurement.
+        let v2_cold = ChunkBm25::open_path(&v2_path).unwrap();
+        TRIPLES_WALKED.store(0, Relaxed);
+        let mut acc_c = vec![0.0; v2_cold.raw_len()];
+        let mut t_c = Vec::new();
+        v2_cold.score_into("auditterm", 0.5, 6.0, &mut acc_c, &mut t_c);
+        assert_eq!(TRIPLES_WALKED.load(Relaxed), 13_334, "cold v2 score_into walks once");
+
+        let fresh_v2 = ChunkBm25::open_path(&v2_path).unwrap();
+        TRIPLES_WALKED.store(0, Relaxed);
+        let mut acc = vec![0.0; fresh_v2.raw_len()];
+        let mut touched = Vec::new();
+        fresh_v2.score_into("auditterm", 0.5, 6.0, &mut acc, &mut touched);
+        assert_eq!(TRIPLES_WALKED.load(Relaxed), 13_334, "cold v2 score_into must walk once");
+
+        TRIPLES_WALKED.store(0, Relaxed);
+        for _ in 0..5 {
+            acc.fill(0.0);
+            touched.clear();
+            v2.score_into("auditterm", 0.5, 6.0, &mut acc, &mut touched);
+            assert_eq!(TRIPLES_WALKED.load(Relaxed), 13_334, "warm v2 score_into must walk once");
+            TRIPLES_WALKED.store(0, Relaxed);
+            assert_eq!(v2.term_df("auditterm"), Some(13_334));
+            assert_eq!(TRIPLES_WALKED.load(Relaxed), 0, "cached term_df walks nothing");
+        }
+
+        // Cold v1 score_into without prior term_df: one walk with rollback
+        // machinery, then warm calls walk once and term_df is O(1).
+        let fresh_v1 = ChunkBm25::open_path(&v1_path).unwrap();
+        TRIPLES_WALKED.store(0, Relaxed);
+        let mut acc1 = vec![0.0; fresh_v1.raw_len()];
+        let mut touched1 = Vec::new();
+        fresh_v1.score_into("auditterm", 0.5, 6.0, &mut acc1, &mut touched1);
+        assert_eq!(TRIPLES_WALKED.load(Relaxed), 13_334, "cold v1 score_into must walk once");
+        assert_eq!(acc1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        TRIPLES_WALKED.store(0, Relaxed);
+        for _ in 0..3 {
+            let mut a = vec![0.0; v1.raw_len()];
+            let mut t = Vec::new();
+            v1.score_into("auditterm", 0.5, 6.0, &mut a, &mut t);
+            assert_eq!(TRIPLES_WALKED.load(Relaxed), 13_334);
+            TRIPLES_WALKED.store(0, Relaxed);
+            assert_eq!(v1.term_df("auditterm"), Some(13_334));
+            assert_eq!(TRIPLES_WALKED.load(Relaxed), 0);
+        }
+        assert_eq!(v2.search("auditterm other", 100), v1.search("auditterm other", 100));
+        assert_eq!(v2.search("auditterm other", 100), legacy_search_v1(&v1, "auditterm other", 100));
+    }
+
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
+    /// Release-mode timing audit on 300k rows with a 100k-posting term:
+    /// `cargo test -p indexio-embed --release bm25_posting_timing_audit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bm25_posting_timing_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v2_path = tmp.path().join("audit2.cibm25");
+        let v1_path = tmp.path().join("audit1.cibm25");
+        let mut rows_v = Vec::with_capacity(300_000);
+        for i in 0..300_000usize {
+            if i % 3 == 0 {
+                rows_v.push((format!("src/a{}.rs", i % 97), format!("auditterm pad{}", i % 200)));
+            } else {
+                rows_v.push((format!("src/b{}.rs", i % 97), format!("fill{} pad{}", i % 500, i % 200)));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        ChunkBm25::create_path(&v2_path, &rows_v).unwrap();
+        let t_v2 = t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        create_v1_path(&v1_path, &rows_v).unwrap();
+        let t_v1 = t0.elapsed().as_secs_f64();
+        drop(rows_v);
+
+        let v2 = ChunkBm25::open_path(&v2_path).unwrap();
+        let v1 = ChunkBm25::open_path(&v1_path).unwrap();
+        assert_eq!(v2.term_df("auditterm"), Some(100_000));
+        assert_eq!(v1.term_df("auditterm"), Some(100_000));
+        assert_eq!(v2.search("auditterm", 50), legacy_search_v1(&v1, "auditterm", 50));
+
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let n_it = 51;
+
+        // Legacy (3 walks per search) measured on v1 segment.
+        for _ in 0..n_it {
+            let _ = legacy_term_df_v1(&v1, "auditterm").unwrap();
+        }
+        let legacy_df = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = legacy_term_df_v1(&v1, "auditterm");
+            ms(s.elapsed())
+        }).collect());
+        let legacy_score = median_ms((0..n_it).map(|_| {
+            let mut acc = vec![0.0; v1.raw_len()];
+            let mut touched = Vec::new();
+            let s = std::time::Instant::now();
+            legacy_score_into_excluding_v1(&v1, "auditterm", 1.5, 4.0, &BTreeSet::new(), &mut acc, &mut touched);
+            ms(s.elapsed())
+        }).collect());
+        let legacy_search = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = legacy_search_v1(&v1, "auditterm", 50);
+            ms(s.elapsed())
+        }).collect());
+
+        // New code on v2 (tagged format) and on v1 (legacy format opened now).
+        let v2_warm_df = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = v2.term_df("auditterm");
+            ms(s.elapsed())
+        }).collect());
+        let v2_warm_search = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = v2.search("auditterm", 50);
+            ms(s.elapsed())
+        }).collect());
+        let v1_warm_search = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = v1.search("auditterm", 50);
+            ms(s.elapsed())
+        }).collect());
+
+        // Cold (fresh open => empty df cache) timings, median of 7 opens.
+        let mut cold_v2_df = Vec::new();
+        let mut cold_v2_search = Vec::new();
+        let mut cold_v1_df = Vec::new();
+        let mut cold_v1_search = Vec::new();
+        for _ in 0..7 {
+            let a = ChunkBm25::open_path(&v2_path).unwrap();
+            let s = std::time::Instant::now();
+            let _ = a.term_df("auditterm");
+            cold_v2_df.push(ms(s.elapsed()));
+            drop(a);
+
+            let a = ChunkBm25::open_path(&v2_path).unwrap();
+            let s = std::time::Instant::now();
+            let _ = a.search("auditterm", 50);
+            cold_v2_search.push(ms(s.elapsed()));
+            drop(a);
+
+            let a = ChunkBm25::open_path(&v1_path).unwrap();
+            let s = std::time::Instant::now();
+            let _ = a.term_df("auditterm");
+            cold_v1_df.push(ms(s.elapsed()));
+            drop(a);
+
+            let a = ChunkBm25::open_path(&v1_path).unwrap();
+            let s = std::time::Instant::now();
+            let _ = a.search("auditterm", 50);
+            cold_v1_search.push(ms(s.elapsed()));
+        }
+
+        println!("\n=== BM25 posting audit: 300k rows, 100k postings (median ms) ===");
+        println!("build times: v2 {t_v2:.2}s, v1 {t_v1:.2}s");
+        println!("legacy v1  term_df (full walk):        {legacy_df:.4} ms");
+        println!("v2 new     term_df cold / warm:         {:.4} / {v2_warm_df:.4} ms", median_ms(cold_v2_df));
+        println!("v1 new     term_df cold / warm:         {:.4} / {:.4} ms (walk once, then O(1))", median_ms(cold_v1_df), {
+            let s = std::time::Instant::now();
+            for _ in 0..1000 { let _ = v1.term_df("auditterm"); }
+            ms(s.elapsed()) / 1000.0
+        });
+        let v2_score_warm = median_ms((0..n_it).map(|_| {
+            let mut acc = vec![0.0; v2.raw_len()];
+            let mut touched = Vec::new();
+            let s = std::time::Instant::now();
+            v2.score_into("auditterm", 1.5, 4.0, &mut acc, &mut touched);
+            ms(s.elapsed())
+        }).collect());
+        let v1_score_warm = median_ms((0..n_it).map(|_| {
+            let mut acc = vec![0.0; v1.raw_len()];
+            let mut touched = Vec::new();
+            let s = std::time::Instant::now();
+            v1.score_into("auditterm", 1.5, 4.0, &mut acc, &mut touched);
+            ms(s.elapsed())
+        }).collect());
+        // score_into alone without allocating/zeroing acc inside the timed span:
+        let mut acc = vec![0.0; v2.raw_len()];
+        let mut touched = Vec::new();
+        let v2_score_pure = median_ms((0..n_it).map(|_| {
+            acc.fill(0.0);
+            touched.clear();
+            let s = std::time::Instant::now();
+            v2.score_into("auditterm", 1.5, 4.0, &mut acc, &mut touched);
+            ms(s.elapsed())
+        }).collect());
+        let legacy_score_pure = median_ms((0..n_it).map(|_| {
+            acc.fill(0.0);
+            touched.clear();
+            let s = std::time::Instant::now();
+            legacy_score_into_excluding_v1(&v1, "auditterm", 1.5, 4.0, &BTreeSet::new(), &mut acc, &mut touched);
+            ms(s.elapsed())
+        }).collect());
+
+        println!("legacy v1  score_into (2 walks):        {legacy_score:.4} ms (excl acc alloc: {legacy_score_pure:.4} ms)");
+        let legacy_1walk_pure = median_ms((0..n_it).map(|_| {
+            acc.fill(0.0);
+            touched.clear();
+            let off = v1.dict.get("auditterm").unwrap() as usize;
+            let postings = v1.postings.as_ref();
+            let s = std::time::Instant::now();
+            legacy_walk(postings, off, |row, tf_body, tf_header| {
+                if row >= 300_000 { return; }
+                let (bl, hl) = v1.row_lens[row as usize];
+                let dl = f64::from(bl) + f64::from(hl);
+                let tfw = f64::from(tf_body) + 3.0 * f64::from(tf_header);
+                let score = 1.5 * tfw * 2.0 / (tfw + 1.0 * (1.0 - 0.35 + 0.35 * dl / 4.0));
+                let slot = &mut acc[row as usize];
+                if *slot == 0.0 { touched.push(row); }
+                *slot += score;
+            });
+            ms(s.elapsed())
+        }).collect());
+        println!("legacy v1  score 1-walk no tomb (pure): {legacy_1walk_pure:.4} ms");
+        println!("v2 new     score_into warm (1 walk):    {v2_score_warm:.4} ms (excl acc alloc: {v2_score_pure:.4} ms)");
+        println!("v1 new     score_into warm (1 walk):    {v1_score_warm:.4} ms");
+        println!("legacy v1  search (3 walks):            {legacy_search:.4} ms");
+        println!("v2 new     search cold / warm (1 walk): {:.4} / {v2_warm_search:.4} ms", median_ms(cold_v2_search));
+        println!("v1 new     search cold / warm:         {:.4} / {v1_warm_search:.4} ms", median_ms(cold_v1_search));
+
+        // Realistic multi-term query (low-df pads, a few thousand touched rows).
+        let q = "pad3 pad17 pad29";
+        let _ = v2.search(q, 10);
+        let _ = v1.search(q, 10);
+        assert_eq!(v2.search(q, 10), legacy_search_v1(&v1, q, 10));
+        let legacy_mq = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = legacy_search_v1(&v1, q, 10);
+            ms(s.elapsed())
+        }).collect());
+        let v2_mq = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = v2.search(q, 10);
+            ms(s.elapsed())
+        }).collect());
+        let v1_mq = median_ms((0..n_it).map(|_| {
+            let s = std::time::Instant::now();
+            let _ = v1.search(q, 10);
+            ms(s.elapsed())
+        }).collect());
+        println!("3-term query search (legacy / v2 / v1 warm): {legacy_mq:.4} / {v2_mq:.4} / {v1_mq:.4} ms");
     }
 }

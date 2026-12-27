@@ -145,26 +145,79 @@ fn add_folder_discovers_repos_then_sync_is_incremental() {
         .env("INDEXIO_MCP_FORMAT", "json")
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
         .spawn().unwrap();
+    // Pipelined requests are answered concurrently (order by id, not stream
+    // position). Pre-refresh requests (1-3) are sent together; dependent
+    // post-refresh requests (4-5) are written only once refresh id=3's response
+    // has arrived, as a real client awaiting its refresh does.
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match stdout.read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&buf) {
+                        if tx.send(v).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().unwrap();
     {
         use std::io::Write as _;
-        let mut stdin = child.stdin.take().unwrap();
-        for m in &msgs { writeln!(stdin, "{m}").unwrap(); }
+        for m in &msgs[..3] {
+            writeln!(stdin, "{m}").unwrap();
+        }
+        stdin.flush().unwrap();
     }
-    let out = child.wait_with_output().unwrap();
-    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let mut lines = Vec::new();
+    while !lines.iter().any(|v: &serde_json::Value| v["id"] == 3) {
+        let v = rx.recv().expect("server closed before refresh_index response");
+        lines.push(v);
+    }
+    {
+        use std::io::Write as _;
+        for m in &msgs[3..] {
+            writeln!(stdin, "{m}").unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    drop(stdin);
+    while let Ok(v) = rx.recv() {
+        lines.push(v);
+    }
+    reader.join().unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp server exited with {status}");
+    lines.sort_by_key(|v| v["id"].as_u64().unwrap_or(u64::MAX));
     assert_eq!(lines.len(), 5, "{:?}", lines);
-    let ins = lines[0]["result"]["instructions"].as_str().unwrap();
+    let by_id: std::collections::HashMap<u64, &serde_json::Value> = lines
+        .iter()
+        .map(|v| (v["id"].as_u64().unwrap(), v))
+        .collect();
+    let ins = by_id[&1]["result"]["instructions"].as_str().unwrap();
     assert!(ins.contains("web") && ins.contains("refresh_index"), "{ins}");
-    let payload = |i: usize| -> serde_json::Value { serde_json::from_str(lines[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
-    assert_eq!(payload(1).as_array().unwrap().len(), 0, "not indexed before refresh");
-    let r = payload(2);
+    let payload = |id: u64| -> serde_json::Value {
+        serde_json::from_str(by_id[&id]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    // The initial lookup's auto-refresh (or the background sync) may pick up the
+    // commit before the explicit refresh request completes.
+    assert!(matches!(payload(2).as_array().unwrap().len(), 0 | 1));
+    let r = payload(3);
     assert_eq!(r["reloaded"], true);
     // the server's first call also starts the background sync of the other
     // repos, which may index the commit before refresh_index gets to it:
     // either way the commit is picked up by this process
     let changed = r["changed_repos"].as_array().unwrap();
     assert!(changed.is_empty() || changed == &[serde_json::json!("web")], "{r}");
-    assert_eq!(payload(3)[0]["path"], "src/fresh.ts", "visible after refresh, same process");
-    let files: Vec<String> = payload(4)["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
+    let after = payload(4);
+    assert_eq!(after[0]["path"], "src/fresh.ts", "visible after refresh, same process: {after}");
+    let files: Vec<String> = payload(5)["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect();
     assert_eq!(files, vec!["src/app.ts".to_string(), "src/fresh.ts".to_string()]);
 }

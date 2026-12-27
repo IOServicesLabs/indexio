@@ -15,7 +15,7 @@
 //! Every chunk's `text` is `header + "\n" + source slice`. Untrusted input is
 //! parsed under `catch_unwind`, mirroring `extract`.
 
-use indexio_types::Lang;
+use indexio_types::{ExtractedArtifact, FileGraph, Lang, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Parser};
@@ -42,7 +42,13 @@ pub fn chunks(lang: Lang, path: &str, content: &[u8], max_chars: usize) -> Vec<C
     let max_chars = max_chars.max(1);
     let lines = Lines::new(content);
     if content.len() <= max_chars {
-        return vec![make_chunk(content, &lines, 0, content.len(), path.to_string())];
+        return vec![make_chunk(
+            content,
+            &lines,
+            0,
+            content.len(),
+            path.to_string(),
+        )];
     }
     let Some(s) = spec(lang) else {
         return window_fallback(path, content, &lines, max_chars);
@@ -249,6 +255,30 @@ fn chunk_parsed(
     }
     top.sort_by_key(|&i| defs[i].start);
 
+    // Flatten the top level into items: defs plus non-def siblings.
+    let top_by_id: HashMap<usize, usize> = top
+        .iter()
+        .copied()
+        .map(|i| (defs_id(root, &defs[i]), i))
+        .collect();
+    let top_ranges: Vec<(usize, usize)> =
+        top.iter().map(|&i| (defs[i].start, defs[i].end)).collect();
+    let mut items: Vec<Item> = Vec::new();
+    classify(root, &top_by_id, &top_ranges, &mut items);
+    chunk_with_items(path, content, lines, max_chars, defs, items)
+}
+
+/// Shared emission for already-collected defs and top-level items: builds
+/// child indices, fills byte gaps with non-def items and runs the preamble
+/// merging / def-splitting walker. Never parses.
+fn chunk_with_items(
+    path: &str,
+    content: &[u8],
+    lines: &Lines,
+    max_chars: usize,
+    defs: Vec<Def>,
+    mut items: Vec<Item>,
+) -> Vec<ChunkRec> {
     // Children-of-def index, each list sorted by byte range.
     let mut kids: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -260,15 +290,6 @@ fn chunk_parsed(
         v.sort_by_key(|&i| (defs[i].start, defs[i].end));
     }
 
-    // Flatten the top level into items: defs plus non-def siblings.
-    let top_by_id: HashMap<usize, usize> = top
-        .iter()
-        .copied()
-        .map(|i| (defs_id(root, &defs[i]), i))
-        .collect();
-    let top_ranges: Vec<(usize, usize)> = top.iter().map(|&i| (defs[i].start, defs[i].end)).collect();
-    let mut items: Vec<Item> = Vec::new();
-    classify(root, &top_by_id, &top_ranges, &mut items);
     items.sort_by_key(|it| (it.start, it.end));
     // Fill uncovered byte gaps (whitespace, wrapper prefixes, ...) as non-def
     // items so small interstitial comments join preamble runs.
@@ -276,13 +297,21 @@ fn chunk_parsed(
     let mut pos = 0usize;
     for it in items {
         if it.start > pos {
-            filled.push(Item { start: pos, end: it.start, def: None });
+            filled.push(Item {
+                start: pos,
+                end: it.start,
+                def: None,
+            });
         }
         filled.push(it);
         pos = pos.max(it.end);
     }
     if pos < content.len() {
-        filled.push(Item { start: pos, end: content.len(), def: None });
+        filled.push(Item {
+            start: pos,
+            end: content.len(),
+            def: None,
+        });
     }
 
     let mut ctx = Ctx {
@@ -311,9 +340,7 @@ fn chunk_parsed(
         let run_start = it.start;
         let mut run_end = it.end;
         let mut j = i + 1;
-        while j < filled.len()
-            && ctx.eligible(filled[j])
-            && filled[j].end - run_start <= max_chars
+        while j < filled.len() && ctx.eligible(filled[j]) && filled[j].end - run_start <= max_chars
         {
             run_end = filled[j].end;
             j += 1;
@@ -331,6 +358,119 @@ fn chunk_parsed(
         }
     }
     ctx.out
+}
+
+/// Semantic chunks built from already-extracted graph definition nodes
+/// ([`FileGraph`]) instead of re-parsing `content` with tree-sitter.
+///
+/// Files that fit in `max_chars` (and whitespace-only files) behave exactly
+/// like [`chunks`]. Otherwise definition byte ranges, names, kinds and
+/// containment come from `graph.nodes` and the shared chunk emitter runs
+/// without a parser. When `graph.nodes` is empty (or holds no usable span in
+/// `content`, e.g. a legacy shard without graph facts) this falls back to
+/// [`chunks`], so callers with optional graph coverage stay correct.
+///
+/// Headers for node kinds use [`SymbolKind::name`] and node spans are the
+/// graph's definition spans (statement wrappers such as `export` are not
+/// lifted the way `chunks` lifts them), so chunk text/headers can differ from
+/// [`chunks`] even though boundaries come from the same definitions. Every
+/// chunk's source slice is byte-identical to `content`.
+pub fn chunks_with_graph(
+    lang: Lang,
+    path: &str,
+    content: &[u8],
+    max_chars: usize,
+    graph: &FileGraph,
+) -> Vec<ChunkRec> {
+    if content.iter().all(|b| b.is_ascii_whitespace()) {
+        return Vec::new();
+    }
+    let max_chars = max_chars.max(1);
+    let lines = Lines::new(content);
+    if content.len() <= max_chars {
+        return vec![make_chunk(
+            content,
+            &lines,
+            0,
+            content.len(),
+            path.to_string(),
+        )];
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        chunk_from_graph(path, graph, content, &lines, max_chars)
+            .unwrap_or_else(|| chunks(lang, path, content, max_chars))
+    }))
+    .unwrap_or_else(|_| window_fallback(path, content, &lines, max_chars))
+}
+
+/// Convenience wrapper over [`chunks_with_graph`] taking an already-extracted
+/// artifact (or CAS entry), e.g. one produced by ingest.
+pub fn chunks_with_artifact(
+    lang: Lang,
+    path: &str,
+    content: &[u8],
+    max_chars: usize,
+    artifact: &ExtractedArtifact,
+) -> Vec<ChunkRec> {
+    chunks_with_graph(lang, path, content, max_chars, &artifact.graph)
+}
+
+/// Build chunk defs from graph nodes without parsing; `None` means no usable
+/// graph defs exist and the caller should fall back to [`chunks`].
+fn chunk_from_graph(
+    path: &str,
+    graph: &FileGraph,
+    content: &[u8],
+    lines: &Lines,
+    max_chars: usize,
+) -> Option<Vec<ChunkRec>> {
+    let mut seen_spans: HashSet<(usize, usize)> = HashSet::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new(); // (start, end, graph node index)
+    for (ni, n) in graph.nodes.iter().enumerate() {
+        let (start, end) = (n.start_byte as usize, n.end_byte as usize);
+        if start < end && end <= content.len() && seen_spans.insert((start, end)) {
+            spans.push((start, end, ni));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+
+    let mut defs: Vec<Def> = Vec::with_capacity(spans.len());
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, &(start, end, ni)) in spans.iter().enumerate() {
+        while let Some(&top) = stack.last() {
+            let d = &defs[top];
+            if d.start <= start && end <= d.end {
+                break;
+            }
+            stack.pop();
+        }
+        let parent = stack.last().copied();
+        stack.push(i);
+        let n = &graph.nodes[ni];
+        defs.push(Def {
+            start,
+            end,
+            name: n.name.clone(),
+            kind_str: n.kind.name(),
+            is_const: n.kind == SymbolKind::Const,
+            parent,
+        });
+    }
+
+    let top_items: Vec<Item> = defs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.parent.is_none())
+        .map(|(i, d)| Item {
+            start: d.start,
+            end: d.end,
+            def: Some(i),
+        })
+        .collect();
+    Some(chunk_with_items(path, content, lines, max_chars, defs, top_items))
 }
 
 /// Node id for a def's byte range (ids came from the same tree, but the Def
@@ -601,9 +741,10 @@ fn window_split(
         let (ts, te) = out[out.len() - 1];
         let prev_end = out[out.len() - 2].1;
         let fresh = &content[prev_end.max(ts).min(te)..te];
-        let trivial = fresh
-            .iter()
-            .all(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b','));
+        let trivial = fresh.iter().all(|b| {
+            b.is_ascii_whitespace()
+                || matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b',')
+        });
         if trivial {
             out.pop();
             let n = out.len();
@@ -668,11 +809,16 @@ mod tests {
     fn huge_fn_splits_with_part_headers_and_overlap() {
         let mut src = String::from("fn huge() {\n");
         for i in 0..60 {
-            src.push_str(&format!("    let v{i:02} = compute_something_quite_long({i});\n"));
+            src.push_str(&format!(
+                "    let v{i:02} = compute_something_quite_long({i});\n"
+            ));
         }
         src.push_str("}\n");
         let chunks = chunks(Lang::Rust, "src/huge.rs", src.as_bytes(), 400);
-        let parts: Vec<&ChunkRec> = chunks.iter().filter(|c| c.header.contains("#part")).collect();
+        let parts: Vec<&ChunkRec> = chunks
+            .iter()
+            .filter(|c| c.header.contains("#part"))
+            .collect();
         assert!(parts.len() >= 2, "expected split parts: {chunks:?}");
         assert_eq!(parts[0].header, "src/huge.rs > fn huge#part1");
         assert!(parts[1].header.contains("#part2"));
@@ -828,5 +974,129 @@ mod tests {
             .find(|c| c.header.contains("top_level"))
             .expect("top_level chunk");
         assert_eq!(top.header, "src/m.rs > fn top_level");
+    }
+
+    #[test]
+    fn graph_chunking_reuses_facts_without_parsing() {
+        let mut src = String::from("// header\n");
+        for i in 0..40 {
+            src.push_str(&format!("pub fn function_{i}(x: i32) -> i32 {{ x + {i} }}\n"));
+        }
+        let (_, _, mut graph) = crate::extract_with_graph(Lang::Rust, src.as_bytes());
+        assert!(graph.nodes.len() >= 40);
+        graph.nodes[0].name = "SyntheticFactNameNotInSource".to_string();
+
+        // Lang::Unknown would never use defs if this reparsed or queried.
+        let out = chunks_with_graph(Lang::Unknown, "src/gen.rs", src.as_bytes(), 90, &graph);
+        assert!(out.len() > 10, "expected many graph chunks: {}", out.len());
+        assert!(
+            out.iter().any(|c| c.header.contains("SyntheticFactNameNotInSource")),
+            "supplied graph name missing from headers: {out:?}"
+        );
+        assert!(out.iter().all(|c| src_len(c) <= 90), "chunk exceeded max_chars");
+    }
+
+    #[test]
+    fn graph_chunking_matches_chunks_for_small_and_empty_inputs() {
+        let src = b"fn main() { helper(); }\n";
+        let (_, _, graph) = crate::extract_with_graph(Lang::Rust, src);
+        assert_eq!(
+            chunks_with_graph(Lang::Rust, "a.rs", src, 1200, &graph),
+            chunks(Lang::Rust, "a.rs", src, 1200)
+        );
+        assert!(chunks_with_graph(Lang::Rust, "a.rs", b"", 1200, &graph).is_empty());
+        assert!(chunks_with_graph(Lang::Rust, "a.rs", b"  \n\t", 1200, &graph).is_empty());
+    }
+
+    #[test]
+    fn graph_chunking_falls_back_for_empty_or_unusable_graph() {
+        let mut src = String::new();
+        for i in 0..80 {
+            src.push_str(&format!("fn local_fn_{i}() {{ helper_{i}(); }}\n"));
+        }
+        let content = src.as_bytes();
+        let empty = FileGraph::default();
+        assert_eq!(
+            chunks_with_graph(Lang::Rust, "src/a.rs", content, 200, &empty),
+            chunks(Lang::Rust, "src/a.rs", content, 200)
+        );
+
+        // Every span out of bounds or inverted -> fallback, never a panic.
+        let (_, _, mut bad) = crate::extract_with_graph(Lang::Rust, content);
+        for n in &mut bad.nodes {
+            n.start_byte = u32::MAX;
+            n.end_byte = u32::MAX - 5;
+        }
+        assert_eq!(
+            chunks_with_graph(Lang::Rust, "src/a.rs", content, 200, &bad),
+            chunks(Lang::Rust, "src/a.rs", content, 200)
+        );
+    }
+
+    #[test]
+    fn graph_chunking_ranges_headers_and_sizes_across_languages() {
+        let cases: [(Lang, &str, String); 4] = [
+            (Lang::Rust, "src/lib.rs", RUST_SRC.to_string()),
+            (
+                Lang::Python,
+                "pkg/a.py",
+                concat!(
+                    "import os\nMAX_RETRIES = 3\nclass Animal:\n",
+                    "    def speak(self):\n        return self.voice()\n",
+                    "    def voice(self):\n        return '...'\n",
+                    "def make_animal(name):\n    a = Animal()\n    return a.speak()\n"
+                )
+                .to_string(),
+            ),
+            (
+                Lang::TsJs,
+                "web/a.ts",
+                concat!(
+                    "export interface Item { id: number }\n",
+                    "export class Store {\n  getItem(id: number): Item { return { id }; }\n",
+                    "  all(): Item[] { return [this.getItem(1)]; }\n}\n",
+                    "export function boot(): Store { return new Store(); }\n"
+                )
+                .to_string(),
+            ),
+            (
+                Lang::Go,
+                "cmd/main.go",
+                concat!(
+                    "package main\n\ntype Server struct{ port int }\n",
+                    "func NewServer(port int) *Server { return &Server{port: port} }\n",
+                    "func (s *Server) Start() error { return nil }\n",
+                    "func main() { s := NewServer(8080); _ = s.Start() }\n"
+                )
+                .to_string(),
+            ),
+        ];
+        for (lang, path, src) in cases {
+            let (symbols, _, graph) = crate::extract_with_graph(lang, src.as_bytes());
+            let art = ExtractedArtifact {
+                lang,
+                graph: graph.clone(),
+                ..Default::default()
+            };
+            let max = 60;
+            let via_graph = chunks_with_graph(lang, path, src.as_bytes(), max, &graph);
+            let via_art = chunks_with_artifact(lang, path, src.as_bytes(), max, &art);
+            assert_eq!(via_graph, via_art);
+            assert!(!via_graph.is_empty(), "{path}: no chunks");
+            for c in &via_graph {
+                assert_eq!(c.text.len(), c.header.len() + 1 + src_len(c));
+                assert!(c.start_line >= 1 && c.start_line <= c.end_line, "{c:?}");
+                assert!(src_len(c) <= max + max / 10, "{path}: oversized chunk {c:?}");
+            }
+            for s in &symbols {
+                if s.kind == SymbolKind::Fn {
+                    assert!(
+                        via_graph.iter().any(|c| c.header.contains(&format!("fn {}", s.name))),
+                        "{path}: missing chunk for function {}: {via_graph:?}",
+                        s.name
+                    );
+                }
+            }
+        }
     }
 }

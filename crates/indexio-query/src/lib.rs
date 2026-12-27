@@ -45,6 +45,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod graph;
+pub use graph::{
+    GraphReference, GraphReferenceOptions, GraphReferenceResult, GraphResolveResult,
+    GraphSelector, GraphTraverseCounts, GraphTraverseEdge, GraphTraverseNode,
+    GraphTraverseOptions, GraphTraverseResult, SymbolNode,
+};
 pub mod impact;
 pub use impact::{
     ChangedSymbol, FileChange, FileImpact, ImpactOptions, ImpactReport, ImpactSite,
@@ -766,6 +772,10 @@ struct VerifyCtx<'a> {
     /// the query are scanned (scores still add up in query order).
     lit_order: &'a [usize],
     q: &'a Query,
+    /// One prepared matcher per `q.literals` entry (indexed by literal index,
+    /// parallel to `lit_order` targets), so ASCII case-insensitive automata
+    /// are built once per query instead of once per candidate document.
+    prepared_lits: &'a [verify::PreparedLiteral],
     lit_df: &'a [Option<usize>],
     regex_dfs: &'a [usize],
     regexes: &'a [regex::bytes::Regex],
@@ -798,6 +808,33 @@ pub struct Engine {
     /// Keyed by blob (content-addressed, never stale); bounded, cleared
     /// wholesale when full.
     content_cache: Arc<Mutex<ContentCache>>,
+    /// Lazy fallback reverse index from stable handle `id` to
+    /// `(repo, path, local)` candidates (legacy outline and module IDs, or
+    /// shards without complete persisted SYMBOL_ID postings). Scoped to
+    /// this `Engine` instance (never shared across refreshes, overlays or
+    /// ACL views); `set` is immutable per engine.
+    pub(crate) graph_id_index: Arc<std::sync::OnceLock<graph::GraphIdIndex>>,
+    /// View-scoped graph caches: normalized module/path index, decoded doc
+    /// graph metadata, module and reference resolutions, and incoming hit
+    /// lists. Scoped to this exact `Engine` instance (`set` is immutable per
+    /// engine) and never shared on `open_over` or inherited across reloads;
+    /// every map inside is bounded. See [`Engine::graph_references`].
+    pub(crate) graph_caches: graph::GraphViewCaches,
+    /// Per-Engine service-graph cache: fresh on reload and `open_over`, never
+    /// inherited across views. Scoped to one immutable visible ShardSet.
+    /// Process-wide monotonic identity, fresh for every new Engine view
+    /// (including reloads and open_over views). Unlike an allocation address,
+    /// it is never reused when an old Engine is dropped.
+    service_graph_view_id: u64,
+    service_graph_cache: std::sync::OnceLock<indexio_service_graph::SharedServiceGraphCache>,
+    service_graph_view: std::sync::OnceLock<Arc<indexio_service_graph::ServiceGraphView>>,
+}
+
+static NEXT_SERVICE_GRAPH_VIEW_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_service_graph_view_id() -> u64 {
+    NEXT_SERVICE_GRAPH_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Call sites `who_calls` judges per parallel round (at least `limit`).
@@ -953,6 +990,11 @@ impl Engine {
             sidecars: Default::default(),
             outline_cache: Default::default(),
             content_cache: Default::default(),
+            graph_id_index: Default::default(),
+            graph_caches: Default::default(),
+            service_graph_view_id: next_service_graph_view_id(),
+            service_graph_cache: Default::default(),
+            service_graph_view: Default::default(),
         }
     }
 
@@ -979,6 +1021,11 @@ impl Engine {
             sidecars: Arc::clone(&base.sidecars),
             outline_cache: Arc::clone(&base.outline_cache),
             content_cache: Arc::clone(&base.content_cache),
+            graph_id_index: Default::default(),
+            graph_caches: Default::default(),
+            service_graph_view_id: next_service_graph_view_id(),
+            service_graph_cache: Default::default(),
+            service_graph_view: Default::default(),
         })
     }
 
@@ -1035,6 +1082,73 @@ impl Engine {
 
     pub fn shard_set(&self) -> &ShardSet {
         &self.set
+    }
+
+    /// Live-view service graph built only from `ShardSet::visible_iter()` docs
+    /// (so ACL, hidden deletes, overlays and tombstones apply identically to
+    /// facts, candidates, and issue summaries). Cached per immutable Engine
+    /// view; a reload or `open_over` constructs a distinct Engine and cache.
+    pub fn service_graph_view(
+        &self,
+    ) -> Result<Arc<indexio_service_graph::ServiceGraphView>, indexio_service_graph::ServiceLoadError>
+    {
+        use indexio_service_graph::{
+            ServiceLoadError, ServiceLoadOptions, SharedServiceGraphCache, ViewToken,
+            ViewSnapshot, VisibleFileDoc,
+        };
+
+        struct EngineView<'a> {
+            set: &'a ShardSet,
+            scope: &'a str,
+            view_id: u64,
+        }
+        impl indexio_service_graph::ServiceDocView for EngineView<'_> {
+            fn snapshot(&self) -> Result<ViewSnapshot, ServiceLoadError> {
+                let files = self.set.visible_iter().map(|(si, docid, dm)| {
+                    let repo = self
+                        .set
+                        .shard(si)
+                        .and_then(|s| s.meta().repos.get(dm.repo_id as usize))
+                        .cloned()
+                        .ok_or_else(|| {
+                            ServiceLoadError::adapter("visible doc has unmapped repo_id")
+                        })?;
+                    Ok(VisibleFileDoc {
+                        repo,
+                        path: dm.path.clone(),
+                        content_id: dm.blob.hex(),
+                        source_len: u64::from(dm.raw_len),
+                        service_doc: self.set.service_json(si, docid),
+                    })
+                });
+                let defaults = ServiceLoadOptions::default();
+                ViewSnapshot::from_iter_bounded_bytes(
+                    self.scope,
+                    ViewToken {
+                        generation: self.view_id,
+                        acl_generation: 1,
+                    },
+                    files,
+                    defaults.max_visible_files,
+                    defaults.max_total_doc_bytes,
+                )
+            }
+        }
+
+        if let Some(view) = self.service_graph_view.get() {
+            return Ok(view.clone());
+        }
+        let scope = format!("sg-engine-view-{}", self.service_graph_view_id);
+        let cache = self.service_graph_cache.get_or_init(|| {
+            SharedServiceGraphCache::new(&scope, indexio_service_graph::ServiceLoadOptions::default())
+                .expect("opaque service graph scope is valid")
+        });
+        let loaded = cache.load_view(&EngineView {
+            set: &self.set,
+            scope: &scope,
+            view_id: self.service_graph_view_id,
+        })?;
+        Ok(self.service_graph_view.get_or_init(|| loaded).clone())
     }
 
     /// The vector index for `model_id`, opened once and reused until the
@@ -1153,12 +1267,16 @@ impl Engine {
     /// posting payload length (no decode) and at most
     /// [`MAX_CONSTRAINT_GRAMS`] trigrams are decoded: the rarest few bound
     /// the candidate set as tightly as all of them would, and verification
-    /// is exact anyway. Case-insensitive literals use the union of each
-    /// trigram's ASCII case variants, so smart-case (all-lowercase) queries
-    /// no longer fall to the brute scan. `None` when the needle yields no
-    /// grams (cannot constrain); `Some(empty)` when some trigram occurs in
-    /// no shard at all (cannot match).
+    /// is exact anyway. Case-insensitive literals use the folded casefold
+    /// index when every shard has complete coverage (one key per gram), and
+    /// otherwise fall back to the union of each trigram's ASCII case
+    /// variants, so smart-case (all-lowercase) queries no longer fall to the
+    /// brute scan. `None` when the needle yields no grams (cannot constrain);
+    /// `Some(empty)` when some trigram occurs in no shard at all (cannot match).
     fn gram_candidates(&self, needle: &[u8], case_insensitive: bool) -> Option<Vec<DocRef>> {
+        if case_insensitive && self.set.casefold_index_complete() {
+            return self.casefold_gram_candidates(needle);
+        }
         let gram_list = grams::grams_of(needle, &CommonGrams::empty());
         if gram_list.is_empty() {
             return None;
@@ -1186,6 +1304,46 @@ impl Engine {
             Some(v)
         });
         // Shortest list first; intersect the rest via galloping seek-merge.
+        lists.sort_by_key(|l| l.len());
+        let mut acc = std::mem::take(&mut lists[0]);
+        for l in &lists[1..] {
+            acc = galloping_intersect(&acc, l);
+            if acc.is_empty() {
+                break;
+            }
+        }
+        Some(acc)
+    }
+
+    /// Case-insensitive gram constraint on the complete casefold plane: fold
+    /// the needle byte-wise ASCII-lowercase once, then use one folded gram
+    /// key per gram for decode-free rarity and live-filtered postings (no
+    /// exponential case-variant unions). Final verification is unchanged
+    /// (`PreparedLiteral` is ASCII-case-insensitive and byte-exact).
+    fn casefold_gram_candidates(&self, needle: &[u8]) -> Option<Vec<DocRef>> {
+        let folded = needle.to_ascii_lowercase();
+        let gram_list = grams::grams_of(&folded, &CommonGrams::empty());
+        if gram_list.is_empty() {
+            return None;
+        }
+        let mut groups: Vec<(usize, Vec<u8>)> = Vec::with_capacity(gram_list.len());
+        for g in gram_list {
+            let cost: usize = self.set.casefold_posting_bytes(&g);
+            if cost == 0 {
+                return Some(Vec::new());
+            }
+            groups.push((cost, g));
+        }
+        groups.sort_by_key(|(c, _)| *c);
+        groups.truncate(MAX_CONSTRAINT_GRAMS);
+        let cost: usize = groups.iter().map(|(c, _)| *c).sum();
+        let min = if cost < PAR_GRAMS_MIN_BYTES { usize::MAX } else { 0 };
+        let mut lists: Vec<Vec<DocRef>> = maybe_par(&groups, min, |(_, g)| {
+            let mut v: Vec<DocRef> = self.set.casefold_posting_doc_ids(g);
+            v.sort_unstable();
+            v.dedup();
+            Some(v)
+        });
         lists.sort_by_key(|l| l.len());
         let mut acc = std::mem::take(&mut lists[0]);
         for l in &lists[1..] {
@@ -1243,7 +1401,16 @@ impl Engine {
         let mut regex_dfs: Vec<usize> = Vec::with_capacity(q.regexes.len());
         for pat in &q.regexes {
             let mut regex_cands: Option<Vec<DocRef>> = None;
-            if let Some((lits, ci)) = verify::prefilter_literals(pat) {
+            // `prefilter_literals` covers guaranteed prefixes (and leading
+            // `(?i)` ASCII literals). When it cannot constrain (e.g. leading
+            // `.*` or wildcard classes), fall back to substring literals:
+            // every match contains at least one listed case-sensitive
+            // literal somewhere, so the same union of gram candidate sets is
+            // still a superset of matching documents with `ci = false`.
+            let prefilter = verify::prefilter_literals(pat).or_else(|| {
+                verify::required_substring_literals(pat).map(|lits| (lits, false))
+            });
+            if let Some((lits, ci)) = prefilter {
                 // `lits` is DISJUNCTIVE (one guaranteed prefix per
                 // alternation branch: every match starts with at least one
                 // of them), so the candidate set is the UNION of the
@@ -1387,9 +1554,15 @@ impl Engine {
                 .collect();
             lit_order.sort_by_key(|&i| rarity[i]);
         }
+        let prepared_lits: Vec<verify::PreparedLiteral> = q
+            .literals
+            .iter()
+            .map(|lit| verify::PreparedLiteral::new(&lit.text, lit.case_insensitive))
+            .collect();
         let ctx = VerifyCtx {
             lit_order: &lit_order,
             q,
+            prepared_lits: &prepared_lits,
             lit_df: &lit_df,
             regex_dfs: &regex_dfs,
             regexes: &regexes,
@@ -1452,8 +1625,7 @@ impl Engine {
             Vec::with_capacity(c.q.literals.len() + c.regexes.len());
         let mut lit_matches: Vec<Vec<(u32, u32)>> = vec![Vec::new(); c.q.literals.len()];
         for &i in c.lit_order {
-            let lit = &c.q.literals[i];
-            let m = verify::find_literal(&content, &lit.text, lit.case_insensitive, MAX_HITS_PER_DOC);
+            let m = c.prepared_lits[i].find(&content, MAX_HITS_PER_DOC);
             if m.is_empty() {
                 return None;
             }
@@ -1608,15 +1780,7 @@ impl Engine {
     /// engine with an ACL sees only its allowed repos; `stats` counts every
     /// shard's).
     pub fn visible_repos(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .set
-            .visible_iter()
-            .map(|(si, _, dm)| self.repo_name(si, dm))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        out.sort();
-        out
+        self.set.visible_repos()
     }
 
     /// Indexed file paths matching `pattern` (`list_files`): a glob
@@ -2293,8 +2457,9 @@ fn identifiers_containing(line: &str, needle: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use indexio_core::grams;
-    use indexio_index::ShardWriter;
+    use indexio_index::{ShardWriter, Visibility};
     use indexio_types::{BlobId, CallRec, DocMeta, ExtractedArtifact, SymbolKind, SymbolRec};
 
     #[test]
@@ -2481,6 +2646,7 @@ mod tests {
                 calls: d.calls.clone(),
                 raw_len: content.len() as u32,
                 lang: d.lang,
+                graph: indexio_types::FileGraph::default(),
             };
             let meta = DocMeta {
                 blob: BlobId::from_content(content),
@@ -3359,5 +3525,1231 @@ mod tests {
         assert_eq!(reranked1.len(), 1);
         assert_eq!(reranked1[0].hit.path, "src/hybrid.rs");
         assert!(reranked1[0].rerank_score.is_some());
+    }
+
+
+    #[test]
+    fn prepared_literal_matches_find_literal_semantics() {
+        let cases: Vec<(&[u8], &[u8], bool)> = vec![
+            (b"foo\nbar foo FOO foofoo\nlast line foo", b"foo", false),
+            (b"NeEdLe needle NEEDLE abcneedledef\nNEEDLE\n", b"NeEdLe", true),
+            (b"aaaa\naa\n", b"aa", false),
+            (b"aaaa\naa\n", b"aa", true),
+            ("héllo Héllo HÉLLO héllo\n".as_bytes(), "héllo".as_bytes(), true),
+            (b"abc", b"", false),
+            (b"abc", b"abc", true),
+            (b"short", b"longer than content", false),
+            (b"\x00\xff\xfe\x00\xffabc\n\xff", b"\xff", false),
+        ];
+        for (content, needle, ci) in cases {
+            for max_hits in [0usize, 1, 2, 10, 100] {
+                let expected = verify::find_literal(content, needle, ci, max_hits);
+                let prepared = verify::PreparedLiteral::new(needle, ci);
+                assert_eq!(
+                    prepared.find(content, max_hits),
+                    expected,
+                    "needle={needle:?} ci={ci} max_hits={max_hits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_literals_keep_literal_index_alignment_under_lit_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards = tmp.path().join("shards");
+        std::fs::create_dir_all(&shards).unwrap();
+        let docs = vec![
+            Doc {
+                path: "src/both_a.rs",
+                lang: Lang::Rust,
+                content: "commonword\nNeedLeHere commonword\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/both_b.rs",
+                lang: Lang::Rust,
+                content: "rare_x9z_token\nCOMMONWORD and needle_x\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/common_only.rs",
+                lang: Lang::Rust,
+                content: "commonword everywhere commonword\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+        ];
+        write_shard(&shards, &docs, &["alpha".to_string()]);
+        let eng = Engine::open(tmp.path()).unwrap();
+
+        let q = Query {
+            literals: vec![
+                Literal {
+                    text: b"commonword".to_vec(),
+                    phrase: false,
+                    case_insensitive: false,
+                },
+                Literal {
+                    text: b"needlehere".to_vec(),
+                    phrase: false,
+                    case_insensitive: true,
+                },
+            ],
+            regexes: Vec::new(),
+            filters: Filters::default(),
+        };
+        let one = eng.search_with_cap_lines(&q, 100, 1000, 1);
+        let paths: Vec<&str> = one.hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/both_a.rs"]);
+        assert_eq!(one.hits[0].line, 2, "snippet line comes from second literal match");
+
+        let q2 = Query {
+            literals: vec![
+                Literal {
+                    text: b"commonword".to_vec(),
+                    phrase: false,
+                    case_insensitive: true,
+                },
+                Literal {
+                    text: b"rare_x9z_token".to_vec(),
+                    phrase: false,
+                    case_insensitive: false,
+                },
+            ],
+            regexes: Vec::new(),
+            filters: Filters::default(),
+        };
+        let lines = eng.search_with_cap_lines(&q2, 100, 1000, 5);
+        assert_eq!(lines.hits.len(), 2);
+        assert!(lines.hits.iter().all(|h| h.path == "src/both_b.rs"));
+        assert_eq!(lines.hits[0].line, 1);
+        assert_eq!(lines.hits[1].line, 2);
+    }
+
+    #[test]
+    fn leading_wildcard_regex_fallback_preserves_recall_and_narrows_candidates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards = tmp.path().join("shards");
+        std::fs::create_dir_all(&shards).unwrap();
+        let docs = vec![
+            Doc {
+                path: "src/a.rs",
+                lang: Lang::Rust,
+                content: "alpha quux_prefix_token tail\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/b.rs",
+                lang: Lang::Rust,
+                content: "quux_prefix_token at start\nand quux_suffix_word end\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/c.rs",
+                lang: Lang::Rust,
+                content: "nothing relevant here\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/d.rs",
+                lang: Lang::Rust,
+                content: "QWERTY_suffix_mid then suffix_token lower\nSUFFIX_TOKEN upper\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/e.txt",
+                lang: Lang::Unknown,
+                content: "zzfooquux here and barbazqux there\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/f.txt",
+                lang: Lang::Unknown,
+                content: "only barbazqux branch\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/g.txt",
+                lang: Lang::Unknown,
+                content: "fooquux alone is enough\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+            Doc {
+                path: "src/h.txt",
+                lang: Lang::Unknown,
+                content: "near miss quux_pref and suffix only\n".to_string(),
+                symbols: vec![],
+                calls: vec![],
+            },
+        ];
+        write_shard(&shards, &docs, &["alpha".to_string()]);
+        let eng = Engine::open(tmp.path()).unwrap();
+
+        let mut all_docs: Vec<(usize, u32, String, Vec<u8>)> = Vec::new();
+        for (si, docid, dm) in eng.shard_set().visible_iter() {
+            let content = eng.shard_set().content(si, docid).unwrap();
+            all_docs.push((si, docid, dm.path.clone(), content));
+        }
+        assert_eq!(all_docs.len(), docs.len());
+
+        let patterns = [
+            ".*quux_prefix_token",
+            ".*fooquux",
+            ".*(fooquux|barbazqux)",
+            "[a-z]+_suffix_word",
+            "(?i).*suffix_token",
+            ".*zzfooquux$",
+            "fooquux|.*barbazqux",
+            ".*",
+            ".*quux_pref.*",
+        ];
+        let mut gram_fallback_seen = 0usize;
+        for pat in patterns {
+            let re = verify::compile_regex(pat).unwrap();
+            let expected_paths: BTreeSet<&str> = all_docs
+                .iter()
+                .filter(|(_, _, _, c)| !verify::find_regex_with(c, &re, MAX_HITS_PER_DOC).is_empty())
+                .map(|(_, _, p, _)| p.as_str())
+                .collect();
+
+            let q = Query {
+                literals: Vec::new(),
+                regexes: vec![pat.to_string()],
+                filters: Filters::default(),
+            };
+            let r1 = eng.search(&q, 1000);
+            assert!(!r1.truncated, "pattern {pat} truncated unexpectedly");
+            let got1: BTreeSet<&str> = r1.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(got1, expected_paths, "search recall mismatch for {pat:?}");
+
+            let rl = eng.search_lines(&q, 1000, 10);
+            let gotl: BTreeSet<&str> = rl.hits.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(gotl, expected_paths, "search_lines recall mismatch for {pat:?}");
+
+            if verify::prefilter_literals(pat).is_none() {
+                if let Some(lits) = verify::required_substring_literals(pat) {
+                    assert!(!lits.is_empty());
+                    let mut union = Vec::new();
+                    let mut constrained = true;
+                    for rl in &lits {
+                        match eng.gram_candidates(rl, false) {
+                            Some(cands) => union.extend(cands),
+                            None => {
+                                constrained = false;
+                                break;
+                            }
+                        }
+                    }
+                    if constrained {
+                        gram_fallback_seen += 1;
+                        union.sort_unstable();
+                        union.dedup();
+                        let expected_refs: Vec<(usize, u32)> = all_docs
+                            .iter()
+                            .filter(|(_, _, _, c)| !verify::find_regex_with(c, &re, 100).is_empty())
+                            .map(|(si, d, _, _)| (*si, *d))
+                            .collect();
+                        for dr in expected_refs {
+                            assert!(union.contains(&dr), "{pat}: union lost doc {dr:?}");
+                        }
+                        assert!(union.len() <= all_docs.len());
+                        if pat == ".*(fooquux|barbazqux)" {
+                            assert!(union.len() < all_docs.len(), "disjunctive gram union narrowed candidates");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(gram_fallback_seen >= 3, "expected several patterns to use gram-union fallback, got {gram_fallback_seen}");
+        assert!(verify::prefilter_literals(".*quux_prefix_token").is_none());
+        assert!(verify::required_substring_literals(".*quux_prefix_token").is_some());
+    }
+
+
+    fn write_bytes_shard(
+        dir: &Path,
+        files: &[(u32, &str, Lang, Vec<u8>)],
+        casefold: bool,
+        repos: &[String],
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut w = ShardWriter::new(dir).unwrap();
+        w.set_casefold_index(casefold);
+        assert_eq!(w.casefold_index_enabled(), casefold);
+        for (repo_id, path, lang, bytes) in files {
+            let art = ExtractedArtifact {
+                ngrams: grams::extract(bytes, &CommonGrams::empty()),
+                symbols: Vec::new(),
+                calls: Vec::new(),
+                raw_len: bytes.len() as u32,
+                lang: *lang,
+                graph: indexio_types::FileGraph::default(),
+            };
+            let meta = DocMeta {
+                blob: BlobId::from_content(bytes),
+                repo_id: *repo_id,
+                path: path.to_string(),
+                lang: *lang,
+                raw_len: bytes.len() as u32,
+            };
+            w.add_doc(&meta, bytes, &art).unwrap();
+        }
+        w.finish(repos).unwrap();
+    }
+
+    fn legacy_gram_candidates_ref(
+        set: &ShardSet,
+        needle: &[u8],
+        case_insensitive: bool,
+    ) -> Option<Vec<DocRef>> {
+        let gram_list = grams::grams_of(needle, &CommonGrams::empty());
+        if gram_list.is_empty() {
+            return None;
+        }
+        let mut groups: Vec<(usize, Vec<Vec<u8>>)> = Vec::with_capacity(gram_list.len());
+        for g in gram_list {
+            let variants = if case_insensitive {
+                case_variants(&g)
+            } else {
+                vec![g]
+            };
+            let cost: usize = variants.iter().map(|v| set.posting_bytes(v)).sum();
+            if cost == 0 {
+                return Some(Vec::new());
+            }
+            groups.push((cost, variants));
+        }
+        groups.sort_by_key(|(c, _)| *c);
+        groups.truncate(MAX_CONSTRAINT_GRAMS);
+        let mut lists: Vec<Vec<DocRef>> = groups
+            .iter()
+            .map(|(_, variants)| {
+                let mut v: Vec<DocRef> = Vec::new();
+                for g in variants {
+                    v.extend(set.posting_doc_ids(g));
+                }
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        lists.sort_by_key(|l| l.len());
+        let mut acc = std::mem::take(&mut lists[0]);
+        for l in &lists[1..] {
+            acc = galloping_intersect(&acc, l);
+            if acc.is_empty() {
+                break;
+            }
+        }
+        Some(acc)
+    }
+
+    fn casefold_fixture_files() -> (Vec<String>, Vec<(u32, &'static str, Lang, Vec<u8>)>) {
+        let repos = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let files = vec![
+            (0, "src/a.rs", Lang::Rust, b"pub fn alpha_needle() { let CommonWord = 1; }\n".to_vec()),
+            (0, "src/b.rs", Lang::Rust, b"fn other() { alpha_needle(); commonword(); CommonWord(); }\n".to_vec()),
+            (0, "src/nonascii.rs", Lang::Rust, "héllo HÉLLO Héllo 日本語 日本語abc\n".as_bytes().to_vec()),
+            (0, "src/binary.bin", Lang::Unknown, b"\xff\xfeMixedBin\xffCDab commonword binary\n".to_vec()),
+            (0, "src/tomb.rs", Lang::Rust, b"tombonlytoken alpha_needle commonword\n".to_vec()),
+            (0, "src/hidden.rs", Lang::Rust, b"alpha_needle commonword hidden_token\n".to_vec()),
+            (1, "src/beta.rs", Lang::Rust, b"alpha_needle beta_token commonword\n".to_vec()),
+            (2, "src/gamma.rs", Lang::Rust, b"alpha_needle gamma_token commonword\n".to_vec()),
+        ];
+        (repos, files)
+    }
+
+    #[test]
+    fn casefold_gram_candidates_folded_plane_and_legacy_fallback() {
+        let (repos, files) = casefold_fixture_files();
+        let dir_on = tempfile::tempdir().unwrap();
+        let dir_off = tempfile::tempdir().unwrap();
+        write_bytes_shard(&dir_on.path().join("shards"), &files, true, &repos);
+        write_bytes_shard(&dir_off.path().join("shards"), &files, false, &repos);
+        let eng_on = Engine::open(dir_on.path()).unwrap();
+        let eng_off = Engine::open(dir_off.path()).unwrap();
+        assert!(eng_on.shard_set().casefold_index_complete());
+        assert!(!eng_off.shard_set().casefold_index_complete());
+
+        let needles: Vec<&[u8]> = vec![
+            b"alpha_needle",
+            b"CommonWord",
+            b"commonword",
+            "héllo".as_bytes(),
+            "HÉLLO".as_bytes(),
+            "日本語ab".as_bytes(),
+            b"\xff\xcdab",
+            b"mixedbin\xffcd",
+            b"tombonlytoken",
+            b"ab", // shorter than trigram -> no grams
+            b"supercalifragilisticexpialidocious_needle_commonword", // > MAX_CONSTRAINT_GRAMS
+        ];
+        for n in &needles {
+            for ci in [false, true] {
+                // Case-sensitive path unchanged; incomplete set uses exact legacy body.
+                if !ci {
+                    assert_eq!(
+                        eng_on.gram_candidates(n, false),
+                        eng_off.gram_candidates(n, false),
+                        "case-sensitive gram candidates unchanged for {n:?}"
+                    );
+                }
+                assert_eq!(
+                    eng_off.gram_candidates(n, ci),
+                    legacy_gram_candidates_ref(eng_off.shard_set(), n, ci),
+                    "casefold-off executes legacy case-variant path verbatim"
+                );
+            }
+            if let Some(on_cands) = eng_on.gram_candidates(n, true) {
+                assert_eq!(
+                    on_cands,
+                    {
+                        let mut c = on_cands.clone();
+                        c.sort_unstable();
+                        c.dedup();
+                        c
+                    },
+                    "folded candidate lists are sorted and deduped"
+                );
+            }
+        }
+
+        // Per folded gram: casefold postings equal the union of NGRAM case variants.
+        for g in [
+            b"alp".to_vec(),
+            b"\xc3\xa9a".to_vec(), // non-ASCII bytes fixed, only ASCII 'a' varies
+            b"abc".to_vec(),
+        ] {
+            let folded: Vec<u8> = g.iter().map(u8::to_ascii_lowercase).collect();
+            let folded_set: std::collections::BTreeSet<DocRef> = eng_on
+                .shard_set()
+                .casefold_posting_doc_ids(&folded)
+                .into_iter()
+                .collect();
+            let mut variant_set = std::collections::BTreeSet::new();
+            for v in case_variants(&folded) {
+                for dr in eng_on.shard_set().posting_doc_ids(&v) {
+                    variant_set.insert(dr);
+                }
+            }
+            assert_eq!(folded_set, variant_set, "folded postings == variant union for {g:?}");
+        }
+
+        // Mixed coverage in either direction forces the verbatim legacy path.
+        let up_on = tempfile::tempdir().unwrap();
+        let up_off = tempfile::tempdir().unwrap();
+        let up_files = vec![(0u32, "src/up.rs", Lang::Rust, b"alpha_needle upper_case_token\n".to_vec())];
+        write_bytes_shard(&up_on.path().join("shards"), &up_files, true, &repos[..1].to_vec());
+        write_bytes_shard(&up_off.path().join("shards"), &up_files, false, &repos[..1].to_vec());
+        let vis = || Visibility::default();
+        let mixed_a = Engine::open_over(&eng_on, &[up_off.path().join("shards")], vis()).unwrap();
+        let mixed_b = Engine::open_over(&eng_off, &[up_on.path().join("shards")], vis()).unwrap();
+        for eng in [&mixed_a, &mixed_b] {
+            assert!(!eng.shard_set().casefold_index_complete());
+            for n in [&b"alpha_needle"[..], "héllo".as_bytes(), b"\xff\xcdab"] {
+                assert_eq!(
+                    eng.gram_candidates(n, true),
+                    legacy_gram_candidates_ref(eng.shard_set(), n, true),
+                    "mixed coverage must run legacy case-variant union"
+                );
+            }
+        }
+    }
+
+
+    fn brute_expected_lines(
+        eng: &Engine,
+        q: &Query,
+        per_doc: usize,
+    ) -> BTreeSet<(String, String, u32, u32, String)> {
+        let regexes: Vec<regex::bytes::Regex> = q.regexes.iter().map(|p| verify::compile_regex(p).unwrap()).collect();
+        let prepped: Vec<verify::PreparedLiteral> = q
+            .literals
+            .iter()
+            .map(|l| verify::PreparedLiteral::new(&l.text, l.case_insensitive))
+            .collect();
+        let mut out = BTreeSet::new();
+        'docs: for (si, docid, dm) in eng.shard_set().visible_iter() {
+            if !eng.filters_pass(q, si, dm) {
+                continue;
+            }
+            let content = eng.shard_set().content(si, docid).unwrap();
+            let mut found: Vec<Vec<(u32, u32)>> = Vec::new();
+            for pl in &prepped {
+                let m = pl.find(&content, MAX_HITS_PER_DOC);
+                if m.is_empty() {
+                    continue 'docs;
+                }
+                found.push(m);
+            }
+            for re in &regexes {
+                let m = verify::find_regex_with(&content, re, MAX_HITS_PER_DOC);
+                if m.is_empty() {
+                    continue 'docs;
+                }
+                found.push(m);
+            }
+            let mut lines: Vec<(u32, u32)> = found.iter().flat_map(|m| m.iter().copied()).collect();
+            lines.sort_unstable();
+            lines.dedup_by_key(|(l, _)| *l);
+            lines.truncate(per_doc);
+            for (l, c) in lines {
+                out.insert((eng.repo_name(si, dm), dm.path.clone(), l, c, snippet_line(&content, l)));
+            }
+        }
+        out
+    }
+
+    fn hit_line_set(res: &SearchResult) -> BTreeSet<(String, String, u32, u32, String)> {
+        res.hits
+            .iter()
+            .map(|h| (h.repo.clone(), h.path.clone(), h.line, h.col, h.snippet.clone()))
+            .collect()
+    }
+
+    fn hit_doc_set(res: &SearchResult) -> BTreeSet<(String, String)> {
+        res.hits.iter().map(|h| (h.repo.clone(), h.path.clone())).collect()
+    }
+
+    #[test]
+    fn casefold_search_exact_hits_tombstones_overlays_acl_old_and_mixed() {
+        let (repos, mut files) = casefold_fixture_files();
+        // Add multi-literal target and regex-heavy docs in multiple repos.
+        files.push((0, "src/multi.rs", Lang::Rust, b"alpha_needle and commonword on one\ncommonword line\nalpha_needle\n".to_vec()));
+        files.push((1, "src/multi_beta.rs", Lang::Rust, b"COMMONWORD mixed with Alpha_Needle here\n".to_vec()));
+        files.push((0, "src/regex.rs", Lang::Rust, b"xxalpha_needle_tail yy\nMixedCaseToken inside regexword\n".to_vec()));
+
+        let dir_on = tempfile::tempdir().unwrap();
+        let dir_off = tempfile::tempdir().unwrap();
+        write_bytes_shard(&dir_on.path().join("shards"), &files, true, &repos);
+        write_bytes_shard(&dir_off.path().join("shards"), &files, false, &repos);
+        for d in [&dir_on, &dir_off] {
+            let mut set = ShardSet::open_dir(&d.path().join("shards")).unwrap();
+            let (si, docid) = set.locate("alpha", "src/tomb.rs").unwrap();
+            set.delete_docs(si, &[docid]).unwrap();
+        }
+        let eng_on = Engine::open(dir_on.path()).unwrap();
+        let eng_off = Engine::open(dir_off.path()).unwrap();
+        assert!(eng_on.shard_set().casefold_index_complete());
+        assert!(!eng_off.shard_set().casefold_index_complete());
+
+        // Tombstone-only token: cost from raw payload is > 0 but live list is empty.
+        assert_eq!(eng_on.gram_candidates(b"tombonlytoken", true), Some(Vec::new()));
+
+        let upper_on = tempfile::tempdir().unwrap();
+        let upper_off = tempfile::tempdir().unwrap();
+        let up_files = vec![
+            (0u32, "src/b.rs", Lang::Rust, b"// overlaid\npub fn replaced_line() { ALPHA_NEEDLE(); }\n".to_vec()),
+            (1u32, "src/delta.rs", Lang::Rust, b"delta_only_repo alpha_needle\n".to_vec()),
+        ];
+        let up_repos = vec!["alpha".to_string(), "delta".to_string()];
+        write_bytes_shard(&upper_on.path().join("shards"), &up_files, true, &up_repos);
+        write_bytes_shard(&upper_off.path().join("shards"), &up_files, false, &up_repos);
+
+        let make_vis = || Visibility {
+            hidden: std::collections::HashSet::from([("alpha".to_string(), "src/hidden.rs".to_string())]),
+            allow: Some(std::sync::Arc::new(|r: &str| r != "beta" && r != "gamma")),
+        };
+        let views: Vec<(&str, Engine)> = vec![
+            ("on_base", Engine::open(dir_on.path()).unwrap()),
+            ("off_base", Engine::open(dir_off.path()).unwrap()),
+            ("on_over", Engine::open_over(&eng_on, &[upper_on.path().join("shards")], make_vis()).unwrap()),
+            ("off_over", Engine::open_over(&eng_off, &[upper_off.path().join("shards")], make_vis()).unwrap()),
+            ("mixed_on_base", Engine::open_over(&eng_on, &[upper_off.path().join("shards")], make_vis()).unwrap()),
+            ("mixed_off_base", Engine::open_over(&eng_off, &[upper_on.path().join("shards")], make_vis()).unwrap()),
+        ];
+
+        let lit_q = |lits: Vec<(Vec<u8>, bool)>| Query {
+            literals: lits.into_iter().map(|(text, case_insensitive)| Literal { text, phrase: false, case_insensitive }).collect(),
+            regexes: Vec::new(),
+            filters: Filters::default(),
+        };
+        let re_q = |pats: Vec<&str>| Query {
+            literals: Vec::new(),
+            regexes: pats.into_iter().map(str::to_string).collect(),
+            filters: Filters::default(),
+        };
+        let queries: Vec<(&str, Query)> = vec![
+            ("ci_single", lit_q(vec![(b"alpha_needle".to_vec(), true)])),
+            ("ci_mixed_case", lit_q(vec![(b"Alpha_Needle".to_vec(), true)])),
+            ("ci_common", lit_q(vec![(b"commonword".to_vec(), true)])),
+            ("ci_nonascii", lit_q(vec![("héllo".as_bytes().to_vec(), true)])),
+            ("cs_nonascii_upper", lit_q(vec![("HÉLLO".as_bytes().to_vec(), false)])),
+            ("ci_invalid_utf8", lit_q(vec![(b"\xff\xcdab".to_vec(), true)])),
+            ("ci_tombstone_only", lit_q(vec![(b"tombonlytoken".to_vec(), true)])),
+            ("cs_literal", lit_q(vec![(b"CommonWord".to_vec(), false)])),
+            (
+                "multi_ci_ci",
+                lit_q(vec![(b"alpha_needle".to_vec(), true), (b"commonword".to_vec(), true)]),
+            ),
+            (
+                "multi_cs_ci",
+                lit_q(vec![(b"commonword".to_vec(), false), ("Héllo".as_bytes().to_vec(), true)]),
+            ),
+            ("re_ci_simple", re_q(vec!["(?i)alpha_needle"])),
+            ("re_ci_leading_wild", re_q(vec!["(?i).*alpha_needle"])),
+            ("re_ci_trailing_wild", re_q(vec!["(?i)commonword.*"])),
+            ("re_mixed_multi", {
+                let mut q = lit_q(vec![(b"alpha_needle".to_vec(), true)]);
+                q.regexes = vec!["(?i)common.*".to_string()];
+                q
+            }),
+            ("re_alt", re_q(vec!["(?i)(alpha|beta)_token"])),
+            ("re_class", re_q(vec!["(?i)[a-z]+_needle"])),
+        ];
+
+        for (vname, eng) in &views {
+            for (qname, q) in &queries {
+                let expected_lines = brute_expected_lines(eng, q, 50);
+                let expected_docs: BTreeSet<(String, String)> = expected_lines
+                    .iter()
+                    .map(|(r, p, _, _, _)| (r.clone(), p.clone()))
+                    .collect();
+
+                let got_lines = eng.search_lines(q, 100_000, 50);
+                assert_eq!(
+                    hit_line_set(&got_lines),
+                    expected_lines,
+                    "exact lines/snippets mismatch on view={vname} query={qname}"
+                );
+                let got_docs = hit_doc_set(&eng.search(q, 100_000));
+                assert_eq!(got_docs, expected_docs, "doc hit set mismatch on view={vname} query={qname}");
+            }
+            if *vname == "mixed_on_base" || *vname == "mixed_off_base" {
+                assert!(!eng.shard_set().casefold_index_complete());
+                for n in [&b"alpha_needle"[..], b"commonword", b"\xff\xcdab"] {
+                    assert_eq!(
+                        eng.gram_candidates(n, true),
+                        legacy_gram_candidates_ref(eng.shard_set(), n, true)
+                    );
+                }
+            } else if *vname == "on_base" || *vname == "on_over" {
+                assert!(eng.shard_set().casefold_index_complete());
+            } else {
+                assert!(!eng.shard_set().casefold_index_complete());
+            }
+        }
+
+        // On vs off identical views produce identical final hits for every query.
+        for (a, b) in [("on_base", "off_base"), ("on_over", "off_over")] {
+            let ea = &views.iter().find(|v| v.0 == a).unwrap().1;
+            let eb = &views.iter().find(|v| v.0 == b).unwrap().1;
+            for (qname, q) in &queries {
+                assert_eq!(
+                    hit_line_set(&ea.search_lines(q, 100_000, 50)),
+                    hit_line_set(&eb.search_lines(q, 100_000, 50)),
+                    "casefold-on vs off final lines differ for {a}/{b} {qname}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visible_repos_matches_legacy_formula_and_shard_set_api() {
+        let (repos, files) = casefold_fixture_files();
+        let dir = tempfile::tempdir().unwrap();
+        write_bytes_shard(&dir.path().join("shards"), &files, true, &repos);
+        let base = Engine::open(dir.path()).unwrap();
+
+        let upper = tempfile::tempdir().unwrap();
+        // Upper shadows all alpha files except a.rs via hidden, or replaces b.rs.
+        let up_files = vec![
+            (0u32, "src/b.rs", Lang::Rust, b"pub fn overlay_fn() {}\n".to_vec()),
+            (1u32, "src/delta.rs", Lang::Rust, b"pub fn d() {}\n".to_vec()),
+        ];
+        write_bytes_shard(&upper.path().join("shards"), &up_files, true, &["alpha".to_string(), "delta".to_string()]);
+
+        let legacy_vis_repos = |eng: &Engine| -> Vec<String> {
+            let mut out: Vec<String> = eng
+                .shard_set()
+                .visible_iter()
+                .map(|(si, _, dm)| eng.repo_name(si, dm))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            out.sort();
+            out
+        };
+
+        assert_eq!(base.visible_repos(), vec!["alpha", "beta", "gamma"]);
+        assert_eq!(base.visible_repos(), base.shard_set().visible_repos());
+        assert_eq!(base.visible_repos(), legacy_vis_repos(&base));
+
+        let allow_ab = || Visibility {
+            hidden: HashSet::new(),
+            allow: Some(std::sync::Arc::new(|r: &str| r != "gamma")),
+        };
+        let v_acl = Engine::open_over(&base, &[], allow_ab()).unwrap();
+        assert_eq!(v_acl.visible_repos(), vec!["alpha", "beta"]);
+        assert_eq!(v_acl.visible_repos(), legacy_vis_repos(&v_acl));
+
+        let v_hidden_beta = Engine::open_over(
+            &base,
+            &[],
+            Visibility {
+                hidden: HashSet::from([("beta".to_string(), "src/beta.rs".to_string())]),
+                allow: Some(std::sync::Arc::new(|r: &str| r != "gamma")),
+            },
+        )
+        .unwrap();
+        assert_eq!(v_hidden_beta.visible_repos(), vec!["alpha"]);
+        assert_eq!(v_hidden_beta.visible_repos(), legacy_vis_repos(&v_hidden_beta));
+
+        let v_overlay = Engine::open_over(&base, &[upper.path().join("shards")], allow_ab()).unwrap();
+        assert_eq!(v_overlay.visible_repos(), vec!["alpha", "beta", "delta"]);
+        assert_eq!(v_overlay.visible_repos(), legacy_vis_repos(&v_overlay));
+        assert_eq!(v_overlay.visible_repos(), v_overlay.shard_set().visible_repos());
+    }
+
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "casefold latency/storage A/B benchmark; run in release explicitly"]
+    fn bench_casefold_ci_latency_and_storage() {
+        let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        // (repo_name, root_dir) pairs of real Rust source trees.
+        let mut roots: Vec<(String, PathBuf)> = vec![("indexio".to_string(), ws_root.join("crates"))];
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let reg = PathBuf::from(home).join(".cargo/registry/src");
+        if let Some(idx_entry) = std::fs::read_dir(&reg).into_iter().flatten().flatten().next() {
+            let idx_dir = idx_entry.path();
+            let mut crates: Vec<PathBuf> = std::fs::read_dir(&idx_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    ["syn-", "serde-", "regex-", "tokio-", "rayon-", "clap-", "hashbrown-", "aho-corasick-"]
+                        .iter()
+                        .any(|pre| n.starts_with(pre))
+                })
+                .collect();
+            crates.sort();
+            for c in crates.into_iter().take(40) {
+                let name = c.file_name().and_then(|s| s.to_str()).unwrap_or("crate").to_string();
+                roots.push((name, c.join("src")));
+            }
+        }
+
+        struct Item {
+            repo: String,
+            path: String,
+            lang: Lang,
+            bytes: Vec<u8>,
+        }
+        let mut items: Vec<Item> = Vec::new();
+        let mut total_raw: usize = 0;
+        for (repo, root) in &roots {
+            let mut paths = Vec::new();
+            collect_rs_files(root, &mut paths);
+            paths.sort();
+            for p in paths {
+                if items.len() >= 3000 || total_raw >= 40 * 1024 * 1024 {
+                    break;
+                }
+                let Ok(bytes) = std::fs::read(&p) else { continue };
+                if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                let lang = if p.extension().and_then(|s| s.to_str()) == Some("rs") { Lang::Rust } else { Lang::Unknown };
+                total_raw += bytes.len();
+                items.push(Item { repo: repo.clone(), path: rel, lang, bytes });
+            }
+        }
+
+        let repos: Vec<String> = items
+            .iter()
+            .map(|i| i.repo.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_on = tmp.path().join("on");
+        let dir_off = tmp.path().join("off");
+
+        let build = |dir: &Path, casefold: bool| -> (u128, u64, u64) {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut w = ShardWriter::new(dir).unwrap();
+            w.set_casefold_index(casefold);
+            let t0 = Instant::now();
+            for it in &items {
+                let repo_id = repos.iter().position(|r| *r == it.repo).unwrap() as u32;
+                let (symbols, calls) = indexio_symbols::extract(it.lang, &it.bytes);
+                let art = ExtractedArtifact {
+                    ngrams: grams::extract(&it.bytes, &CommonGrams::empty()),
+                    symbols,
+                    calls,
+                    raw_len: it.bytes.len() as u32,
+                    lang: it.lang,
+                    graph: indexio_types::FileGraph::default(),
+                };
+                let meta = DocMeta {
+                    blob: BlobId::from_content(&it.bytes),
+                    repo_id,
+                    path: it.path.clone(),
+                    lang: it.lang,
+                    raw_len: it.bytes.len() as u32,
+                };
+                w.add_doc(&meta, &it.bytes, &art).unwrap();
+            }
+            w.finish(&repos).unwrap();
+            let build_ms = t0.elapsed().as_millis();
+            let mut bytes_total = 0u64;
+            let mut cf_sec_bytes = 0u64;
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.extension().and_then(|s| s.to_str()) != Some("cidx") {
+                    continue;
+                }
+                let b = std::fs::read(&p).unwrap();
+                bytes_total += b.len() as u64;
+                let sc = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+                for i in 0..sc {
+                    let o = 64 + i * 24;
+                    let k = u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+                    let len = u64::from_le_bytes(b[o + 16..o + 24].try_into().unwrap());
+                    if k == indexio_index::kind::CASEFOLD_NGRAM_FST || k == indexio_index::kind::CASEFOLD_NGRAM_POST {
+                        cf_sec_bytes += len;
+                    }
+                }
+            }
+            (build_ms, bytes_total, cf_sec_bytes)
+        };
+
+        let on_dir = dir_on.join("shards");
+        let off_dir = dir_off.join("shards");
+        let (build_on_ms, bytes_on, cf_sec_bytes) = build(&on_dir, true);
+        let (build_off_ms, bytes_off, cf_sec_off) = build(&off_dir, false);
+        assert!(cf_sec_off < 128, "empty casefold section headers: {cf_sec_off}");
+
+        let eng_on = Engine::open(&dir_on).unwrap();
+        let eng_off = Engine::open(&dir_off).unwrap();
+        eng_on.warm();
+        eng_off.warm();
+        assert!(eng_on.shard_set().casefold_index_complete());
+        assert!(!eng_off.shard_set().casefold_index_complete());
+
+        let mk_lit = |s: &str| Query {
+            literals: vec![Literal { text: s.as_bytes().to_vec(), phrase: false, case_insensitive: true }],
+            regexes: Vec::new(),
+            filters: Filters::default(),
+        };
+        let mk_multi = |ss: &[&str]| Query {
+            literals: ss.iter().map(|s| Literal { text: s.as_bytes().to_vec(), phrase: false, case_insensitive: true }).collect(),
+            regexes: Vec::new(),
+            filters: Filters::default(),
+        };
+        let mk_re = |p: &str| Query {
+            literals: Vec::new(),
+            regexes: vec![p.to_string()],
+            filters: Filters::default(),
+        };
+        let suite: Vec<(&str, Query)> = vec![
+            ("ci value", mk_lit("value")),
+            ("ci self", mk_lit("self")),
+            ("ci result", mk_lit("result")),
+            ("ci parser", mk_lit("parser")),
+            ("ci config", mk_lit("config")),
+            ("ci symbol", mk_lit("symbol")),
+            ("ci rare needle casefold", mk_lit("casefold")),
+            ("ci absent token", mk_lit("zzqxy_nonexistent_token")),
+            ("ci multi value parser", mk_multi(&["value", "parser"])),
+            ("ci multi result config", mk_multi(&["result", "config"])),
+            ("ci multi symbol engine", mk_multi(&["symbol", "engine"])),
+            ("ci regex pub fn", mk_re("(?i)^pub fn ")),
+            ("ci regex impl trait", mk_re("(?i)impl .* for ")),
+            ("parse lowercase value", parse("value").unwrap()),
+            ("parse lowercase config", parse("config").unwrap()),
+        ];
+
+        // Verify final doc hit sets match across A/B before timing.
+        for (name, q) in &suite {
+            let a = eng_on.search(q, 1000);
+            let b = eng_off.search(q, 1000);
+            assert_eq!(hit_doc_set(&a), hit_doc_set(&b), "A/B doc hits differ for {name}");
+        }
+
+        // Warmup.
+        for _ in 0..3 {
+            for (_, q) in &suite {
+                let _ = eng_on.search(q, 50);
+                let _ = eng_off.search(q, 50);
+            }
+        }
+
+        const ROUNDS: usize = 15;
+        let mut on_suite_ms = Vec::with_capacity(ROUNDS);
+        let mut off_suite_ms = Vec::with_capacity(ROUNDS);
+        let mut per_q_on: Vec<Vec<f64>> = vec![Vec::new(); suite.len()];
+        let mut per_q_off: Vec<Vec<f64>> = vec![Vec::new(); suite.len()];
+        for _ in 0..ROUNDS {
+            let t0 = Instant::now();
+            for (i, (_, q)) in suite.iter().enumerate() {
+                let tq = Instant::now();
+                let _ = eng_on.search(q, 50);
+                per_q_on[i].push(tq.elapsed().as_secs_f64() * 1000.0);
+            }
+            on_suite_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            for (i, (_, q)) in suite.iter().enumerate() {
+                let tq = Instant::now();
+                let _ = eng_off.search(q, 50);
+                per_q_off[i].push(tq.elapsed().as_secs_f64() * 1000.0);
+            }
+            off_suite_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let m_on = med(&mut on_suite_ms);
+        let m_off = med(&mut off_suite_ms);
+
+        println!("CF_BENCH files={} raw_bytes={} queries={}", items.len(), total_raw, suite.len());
+        println!(
+            "CF_BENCH shard_bytes_on={} shard_bytes_off={} delta_bytes={} delta_pct={:.2}% cf_sections_bytes_on={} cf_sections_bytes_off={} (env INDEXIO_CASEFOLD_INDEX=0 equivalent: set_casefold_index(false))",
+            bytes_on,
+            bytes_off,
+            bytes_on as i64 - bytes_off as i64,
+            (bytes_on as f64 - bytes_off as f64) * 100.0 / bytes_off as f64,
+            cf_sec_bytes,
+            cf_sec_off
+        );
+        println!("CF_BENCH index_build_ms_on={} index_build_ms_off={}", build_on_ms, build_off_ms);
+        println!("CF_BENCH suite_wall_ms_median_on={:.2} off={:.2} speedup={:.2}x", m_on, m_off, m_off / m_on);
+        for (i, (name, _)) in suite.iter().enumerate() {
+            let a = med(&mut per_q_on[i]);
+            let b = med(&mut per_q_off[i]);
+            println!("CF_BENCH_Q {:28} on={:.3} ms off={:.3} ms ratio_off/on={:.2}x", name, a, b, b / a);
+        }
+
+        let planner_needles: &[&str] = &[
+            "value", "self", "result", "parser", "config", "symbol", "casefold", "function", "public", "import",
+        ];
+        for _ in 0..20 {
+            for n in planner_needles {
+                let _ = eng_on.gram_candidates(n.as_bytes(), true);
+                let _ = eng_off.gram_candidates(n.as_bytes(), true);
+            }
+        }
+        for n in planner_needles {
+            let mut t_on = Vec::new();
+            let mut t_off = Vec::new();
+            for _ in 0..50 {
+                let t = Instant::now();
+                let _ = eng_on.gram_candidates(n.as_bytes(), true);
+                t_on.push(t.elapsed().as_secs_f64() * 1e6);
+                let t = Instant::now();
+                let _ = eng_off.gram_candidates(n.as_bytes(), true);
+                t_off.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+            let c_on = eng_on.gram_candidates(n.as_bytes(), true).map(|v| v.len()).unwrap_or(0);
+            let c_off = eng_off.gram_candidates(n.as_bytes(), true).map(|v| v.len()).unwrap_or(0);
+            println!(
+                "CF_PLANNER {:10} on_us={:.0} off_us={:.0} speedup={:.2}x cand_on={} cand_off={}",
+                n,
+                med(&mut t_on),
+                med(&mut t_off),
+                med(&mut t_off) / med(&mut t_on),
+                c_on,
+                c_off
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_graph_engine_tests {
+    use super::*;
+    use indexio_index::{DocWriteOptions, ShardSet, ShardWriter, Visibility};
+    use indexio_service_graph::{
+        FileServiceDoc, MatchStatus, MatchTargetsQuery, PageRequest, Precision,
+        QueryError, RouteLookupQuery, ServiceDocLimits, SqlDirection, SqlLookupQuery,
+    };
+    use indexio_types::{BlobId, DocMeta, ExtractedArtifact, Lang};
+
+    fn write_sg_shard(
+        dir: &Path,
+        rows: &[(&str, &str, &str, bool)],
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut repos: Vec<String> = rows.iter().map(|r| r.0.to_string()).collect();
+        repos.sort();
+        repos.dedup();
+        let mut writer = ShardWriter::new(dir).unwrap();
+        for (repo, path, source, corrupt) in rows {
+            let bytes = source.as_bytes();
+            let lang = Lang::from_path(path);
+            let meta = DocMeta {
+                blob: BlobId::from_content(bytes),
+                repo_id: repos.iter().position(|r| r == repo).unwrap() as u32,
+                path: (*path).to_string(),
+                lang,
+                raw_len: bytes.len() as u32,
+            };
+            let art = ExtractedArtifact {
+                raw_len: bytes.len() as u32,
+                lang,
+                ..Default::default()
+            };
+            let service_json = if *corrupt {
+                Some(b"{broken".to_vec())
+            } else {
+                let doc = FileServiceDoc::extract(
+                    repo,
+                    path,
+                    &meta.blob.hex(),
+                    source,
+                    ServiceDocLimits::default(),
+                )
+                .unwrap();
+                if doc.facts.is_empty() {
+                    None
+                } else {
+                    Some(doc.to_bytes().unwrap())
+                }
+            };
+            writer
+                .add_doc_with_options(
+                    &meta,
+                    bytes,
+                    &art,
+                    &DocWriteOptions {
+                        has_graph: Some(false),
+                        service_json,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        writer.finish(&repos).unwrap();
+    }
+
+    #[test]
+    fn engine_service_graph_view_live_cache_freshness_and_corrupt_issues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards = tmp.path().join("shards");
+        write_sg_shard(
+            &shards,
+            &[
+                ("alpha", "server.rs", r#"fn app() { Router::new().route("/things/{id}", get(show)); }"#, false),
+                ("beta", "client.py", "import requests\nrequests.get('https://example.test/things/5')\n", false),
+                ("secret", "secret.py", "@app.get('/hidden-route')\ndef h(): pass\n", false),
+                ("alpha", "broken.rs", r#"fn app() { Router::new().route("/broken-route", get(b)); }"#, true),
+            ],
+        );
+        let base = Engine::from_shard_set(ShardSet::open_dir(&shards).unwrap());
+        let v1 = base.service_graph_view().unwrap();
+        let v2 = base.service_graph_view().unwrap();
+        assert!(Arc::ptr_eq(&v1, &v2), "immutable Engine view handle is O(1) cached");
+        assert_eq!(v1.report.rejected_service_docs, 1);
+        assert_eq!(v1.issues.len(), 1);
+        assert!(v1
+            .lookup_routes(&RouteLookupQuery { path: Some("/broken-route".into()), ..Default::default() })
+            .unwrap()
+            .items
+            .is_empty());
+        assert_eq!(v1.report.parsed_service_docs_this_load, 4);
+
+        let t1 = std::time::Instant::now();
+        let _ = base.service_graph_view().unwrap();
+        let warm_us = t1.elapsed().as_micros();
+
+        let shared_hits = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let v = base.service_graph_view().unwrap();
+                        assert!(v
+                            .lookup_routes(&RouteLookupQuery { path: Some("/things/{}".into()), ..Default::default() })
+                            .unwrap()
+                            .items
+                            .iter()
+                            .all(|f| f.fact.meta().precision == Precision::Heuristic));
+                        v
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(shared_hits.iter().all(|v| Arc::ptr_eq(v, &v1)));
+
+        let upper = tmp.path().join("upper");
+        write_sg_shard(
+            &upper,
+            &[("alpha", "server.rs", r#"fn app() { Router::new().route("/overlay/{id}", get(show)); }"#, false)],
+        );
+        let hidden = std::collections::HashSet::from([("beta".to_string(), "client.py".to_string())]);
+        let over = Engine::open_over(
+            &base,
+            &[upper],
+            Visibility {
+                hidden,
+                allow: Some(Arc::new(|repo| repo != "secret")),
+            },
+        )
+        .unwrap();
+        over.inherit_caches(&base);
+        let ov = over.service_graph_view().unwrap();
+        assert!(!Arc::ptr_eq(&ov, &v1), "open_over must not inherit service graph");
+        assert_eq!(ov.lookup_routes(&RouteLookupQuery { path: Some("/things/{}".into()), ..Default::default() }).unwrap().items.len(), 0);
+        assert_eq!(ov.lookup_routes(&RouteLookupQuery { path: Some("/overlay/{}".into()), ..Default::default() }).unwrap().items.len(), 1);
+        assert_eq!(ov.lookup_routes(&RouteLookupQuery { path: Some("/hidden-route".into()), ..Default::default() }).unwrap().items.len(), 0);
+        assert!(ov.graph.facts().iter().all(|f| f.meta().location.repo != "secret"));
+        assert!(ov.graph.facts().iter().all(|f| f.meta().location.path != "client.py"));
+
+        let m = ov
+            .match_targets(&MatchTargetsQuery::Http { method: "GET".into(), path: "/overlay/9".into(), host: None })
+            .unwrap();
+        assert_eq!(m.status, MatchStatus::Unique);
+        assert_eq!(m.precision, Precision::Heuristic);
+
+        let sql_view = {
+            let sdir = tmp.path().join("sql_shards");
+            write_sg_shard(
+                &sdir,
+                &[
+                    ("a", "r.py", "cursor.execute('SELECT id FROM t_items')\n", false),
+                    ("b", "w.java", r#"class W { void x() { jdbc.update("INSERT INTO t_items (id) VALUES (1)"); } }"#, false),
+                ],
+            );
+            let e = Engine::from_shard_set(ShardSet::open_dir(&sdir).unwrap());
+            e.service_graph_view().unwrap()
+        };
+        let reader_id = sql_view
+            .lookup_sql(&SqlLookupQuery { direction: Some(SqlDirection::Reader), ..Default::default() })
+            .unwrap()
+            .items[0]
+            .fact_id
+            .clone();
+        let trace = sql_view.trace(&indexio_service_graph::TraceRequest {
+            fact_ids: vec![reader_id],
+            options: Default::default(),
+        }).unwrap();
+        assert_eq!(trace.edges.len(), 1);
+        println!("SG_QUERY warm_view_lookup_us={warm_us}");
+    }
+
+    #[test]
+    fn service_graph_cursor_scope_never_reused_across_drop_reopen_or_open_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards = tmp.path().join("shards");
+        write_sg_shard(
+            &shards,
+            &[
+                ("r", "a.py", "@app.get('/one')\ndef a(): pass\n", false),
+                ("r", "b.py", "@app.get('/two')\ndef b(): pass\n", false),
+                ("r", "c.py", "@app.get('/three')\ndef c(): pass\n", false),
+            ],
+        );
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut previous_max = 0u64;
+        // Rapidly drop and reopen identical-content Engines to stress allocator address reuse.
+        for _ in 0..400 {
+            let e1 = Engine::open(&shards).unwrap();
+            let v1 = e1.service_graph_view().unwrap();
+            assert!(v1.view.generation > previous_max, "view generation not monotonic");
+            assert!(seen_ids.insert(v1.view.generation), "view ID reused");
+            previous_max = v1.view.generation;
+            let p1 = v1
+                .lookup_routes(&RouteLookupQuery {
+                    page: PageRequest { limit: Some(1), cursor: None },
+                    ..Default::default()
+                })
+                .unwrap();
+            let old_cursor = p1.next_cursor.clone().expect("multiple routes yield cursor");
+
+            // Same-view warm cursor still works and token stays identical.
+            let p_warm = v1
+                .lookup_routes(&RouteLookupQuery {
+                    page: PageRequest { limit: Some(1), cursor: Some(old_cursor.clone()) },
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(p_warm.offset, 1);
+            assert_eq!(p_warm.view, v1.view);
+            drop(v1);
+            drop(e1);
+
+            // Allocate and free intervening ShardSets/Engines to churn heap addresses.
+            for _ in 0..4 {
+                let churn = Engine::open(&shards).unwrap();
+                let cv = churn.service_graph_view().unwrap();
+                assert!(seen_ids.insert(cv.view.generation), "churn view ID reused");
+                previous_max = previous_max.max(cv.view.generation);
+            }
+
+            // Identical files (content IDs unchanged) on a fresh view must reject old cursor.
+            let e2 = Engine::open(&shards).unwrap();
+            let v2 = e2.service_graph_view().unwrap();
+            assert!(seen_ids.insert(v2.view.generation), "post-drop view ID reused");
+            assert_eq!(
+                v2.lookup_routes(&RouteLookupQuery {
+                    page: PageRequest { limit: Some(1), cursor: Some(old_cursor) },
+                    ..Default::default()
+                }),
+                Err(QueryError::InvalidCursor)
+            );
+        }
+
+        // open_over, open_layered, and from_shard_set each get fresh IDs even after inherit_caches.
+        let base = Engine::from_shard_set(ShardSet::open_dir(&shards).unwrap());
+        let bv = base.service_graph_view().unwrap();
+        let b_cursor = bv
+            .lookup_routes(&RouteLookupQuery {
+                page: PageRequest { limit: Some(1), cursor: None },
+                ..Default::default()
+            })
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        let over = Engine::open_over(&base, &[], Visibility::default()).unwrap();
+        over.inherit_caches(&base);
+        let ov = over.service_graph_view().unwrap();
+        assert_ne!(ov.view.generation, bv.view.generation);
+        assert_eq!(
+            ov.lookup_routes(&RouteLookupQuery {
+                page: PageRequest { limit: Some(1), cursor: Some(b_cursor.clone()) },
+                ..Default::default()
+            }),
+            Err(QueryError::InvalidCursor)
+        );
+
+        let layered = Engine::open_layered(&shards, &[], Visibility::default()).unwrap();
+        let lv = layered.service_graph_view().unwrap();
+        let from_set = Engine::from_shard_set(ShardSet::open_dir(&shards).unwrap());
+        let fv = from_set.service_graph_view().unwrap();
+        let ids = [bv.view.generation, ov.view.generation, lv.view.generation, fv.view.generation];
+        let unique: std::collections::HashSet<_> = ids.into_iter().collect();
+        assert_eq!(unique.len(), 4, "constructor view IDs collided: {ids:?}");
     }
 }

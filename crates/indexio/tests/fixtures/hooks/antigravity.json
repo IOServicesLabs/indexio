@@ -1,0 +1,1 @@
+{"toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"cat src/code.rs","WaitMsBeforeAsync":5000,"toolSummary":"read lib"}},"cwd":"$CWD","hookEventName":"PreToolUse"}

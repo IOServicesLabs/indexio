@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use indexio_query::{ChangedSymbol, HybridHit, ImpactReport, ImpactSite};
 use indexio_symbols::OutlineItem;
 use indexio_types::{EngineStats, SearchHit};
+use serde_json::Value;
 
 /// Longest snippet we keep per hit (bytes, on a char boundary).
 const MAX_SNIPPET: usize = 200;
@@ -799,6 +800,475 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
+fn jstr<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+}
+
+fn symbol_kind_text(sym: &Value) -> String {
+    match sym.get("kind") {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(v) if !v.is_null() => v.to_string().trim_matches('"').to_string(),
+        _ => String::new(),
+    }
+}
+
+fn symbol_span_text(sym: &Value) -> String {
+    let start = sym
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .or_else(|| sym.get("line").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let end = sym.get("end_line").and_then(Value::as_u64).unwrap_or(start);
+    if start == 0 {
+        return String::new();
+    }
+    if end > start {
+        format!("{start}-{end}")
+    } else {
+        format!("{start}")
+    }
+}
+
+fn symbol_location(sym: &Value) -> String {
+    let repo = jstr(sym, &["repo"]).unwrap_or("");
+    let path = jstr(sym, &["path"]).unwrap_or("");
+    let span = symbol_span_text(sym);
+    match (repo.is_empty(), path.is_empty(), span.is_empty()) {
+        (false, false, false) => format!("{repo}:{path}:{span}"),
+        (false, false, true) => format!("{repo}:{path}"),
+        _ => String::new(),
+    }
+}
+
+fn symbol_id_of(sym: &Value) -> Option<&str> {
+    jstr(sym, &["id", "symbol_id"])
+}
+
+fn symbol_ref_of(sym: &Value) -> Option<&str> {
+    jstr(sym, &["ref", "reference"])
+}
+
+fn symbol_label(sym: &Value) -> String {
+    let name = jstr(sym, &["qualified_name", "name", "label"]).unwrap_or("?");
+    let kind = symbol_kind_text(sym);
+    if kind.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({kind})")
+    }
+}
+
+fn symbol_brief(sym: &Value) -> String {
+    let mut parts = vec![symbol_label(sym)];
+    let loc = symbol_location(sym);
+    if !loc.is_empty() {
+        parts.push(loc);
+    }
+    if let Some(id) = symbol_id_of(sym) {
+        parts.push(format!("id={id}"));
+    }
+    if let Some(r) = symbol_ref_of(sym) {
+        parts.push(format!("ref={r}"));
+    }
+    parts.join("  ")
+}
+
+fn write_candidates(out: &mut String, v: &Value, max_rows: usize) {
+    let cands = v.get("candidates").and_then(Value::as_array);
+    if let Some(cands) = cands {
+        for c in cands.iter().take(max_rows) {
+            let _ = writeln!(out, "  - {}", symbol_brief(c));
+        }
+        if cands.len() > max_rows {
+            let _ = writeln!(out, "  - … +{} more candidates", cands.len() - max_rows);
+        }
+    }
+}
+
+fn fallback_note(v: &Value) -> String {
+    if !v
+        .get("fallback_used")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return String::new();
+    }
+    match v.get("legacy_candidate_files").and_then(Value::as_u64) {
+        Some(n) if n > 0 => format!(
+            "\n-- fallback used: graph coverage incomplete ({n} legacy candidate files checked)"
+        ),
+        _ => "\n-- fallback used: graph coverage incomplete; legacy name-based data may be broad"
+            .to_string(),
+    }
+}
+
+/// `resolve_symbol`: canonical handle or ranked candidates, never a guess on ambiguity.
+pub fn resolve_symbol(v: &Value) -> String {
+    let mut out = String::new();
+    let resolved = v.get("resolved").and_then(Value::as_bool).unwrap_or(false);
+    let ambiguous = v.get("ambiguous").and_then(Value::as_bool).unwrap_or(false);
+    if resolved && !ambiguous {
+        if let Some(sym) = v.get("symbol").filter(|s| s.is_object()) {
+            let _ = write!(out, "{}", symbol_label(sym));
+            let loc = symbol_location(sym);
+            if !loc.is_empty() {
+                let _ = write!(out, "  {loc}");
+            }
+            out.push('\n');
+            if let Some(id) = symbol_id_of(sym) {
+                let _ = writeln!(out, "id: {id}");
+            }
+            if let Some(r) = symbol_ref_of(sym) {
+                let _ = writeln!(out, "ref: {r}");
+            }
+            if let Some(sig) = jstr(sym, &["signature"]) {
+                let _ = writeln!(out, "sig: {}", snippet(sig));
+            }
+            if let Some(module) = jstr(sym, &["module"]) {
+                let _ = writeln!(out, "module: {module}");
+            }
+            out.truncate(out.trim_end_matches('\n').len());
+            out.push_str(&fallback_note(v));
+            return out;
+        }
+    }
+    let cands = v
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if ambiguous || cands > 0 {
+        let total = v
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|t| t as usize)
+            .unwrap_or(cands);
+        if ambiguous {
+            let _ = writeln!(out, "ambiguous symbol selector: {} candidate{} (showing {cands}; total {total}). Pass an exact id or ref to select one:", cands, plural(cands));
+        } else {
+            let _ = writeln!(
+                out,
+                "no unique symbol match; {} candidate{}:",
+                cands,
+                plural(cands)
+            );
+        }
+        write_candidates(&mut out, v, 20);
+        out.truncate(out.trim_end_matches('\n').len());
+    } else {
+        out.push_str("no symbol matches selector");
+    }
+    out.push_str(&fallback_note(v));
+    out
+}
+
+fn enclosing_label(r: &Value) -> Option<String> {
+    for k in [
+        "enclosing",
+        "enclosing_symbol",
+        "from_symbol",
+        "caller_symbol",
+        "caller",
+        "enclosing_name",
+    ] {
+        if let Some(v) = r.get(k) {
+            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if v.is_object() {
+                return Some(symbol_label(v));
+            }
+        }
+    }
+    None
+}
+
+/// `find_references`: typed reference rows grouped by file with columns, confidence, caller and snippets.
+pub fn find_references(v: &Value) -> String {
+    let mut out = String::new();
+    let resolved = v.get("resolved").and_then(Value::as_bool).unwrap_or(false);
+    let ambiguous = v.get("ambiguous").and_then(Value::as_bool).unwrap_or(false);
+    if ambiguous {
+        let cands = v
+            .get("candidates")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let _ = writeln!(out, "ambiguous target: {cands} candidate{}, references withheld. Narrow the selector or pass an id/ref:", cands);
+        write_candidates(&mut out, v, 20);
+        out.truncate(out.trim_end_matches('\n').len());
+        out.push_str(&fallback_note(v));
+        return out;
+    }
+    if !resolved {
+        out.push_str("target symbol not found");
+        out.push_str(&fallback_note(v));
+        return out;
+    }
+    let target = v
+        .get("symbol")
+        .filter(|s| s.is_object())
+        .map(symbol_label)
+        .unwrap_or_else(|| "target".to_string());
+    let refs = v.get("references").and_then(Value::as_array);
+    let empty = Vec::new();
+    let refs = refs.unwrap_or(&empty);
+    let total = v
+        .get("total")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(refs.len());
+    let scope = jstr(v, &["scope"]).unwrap_or("repo");
+    let _ = writeln!(
+        out,
+        "references of {target}: {} shown of {total} (scope {scope})",
+        refs.len()
+    );
+
+    let mut order: Vec<(&str, &str)> = Vec::new();
+    let mut by_file: BTreeMap<(&str, &str), Vec<&Value>> = BTreeMap::new();
+    for r in refs {
+        let key = (
+            jstr(r, &["repo"]).unwrap_or(""),
+            jstr(r, &["path"]).unwrap_or(""),
+        );
+        if !by_file.contains_key(&key) {
+            order.push(key);
+        }
+        by_file.entry(key).or_default().push(r);
+    }
+    for key in order {
+        let _ = writeln!(out, "{}:{}", key.0, key.1);
+        if let Some(rows) = by_file.remove(&key) {
+            for r in rows {
+                let line = r.get("line").and_then(Value::as_u64).unwrap_or(0);
+                let col = r.get("col").and_then(Value::as_u64).unwrap_or(0);
+                let rk = jstr(r, &["ref_kind", "kind"]).unwrap_or("ref");
+                let via = jstr(r, &["resolved_by"]);
+                let conf_num = r.get("confidence").and_then(Value::as_f64).map(|c| {
+                    let s = format!("{c:.2}");
+                    s.trim_end_matches('0').trim_end_matches('.').to_string()
+                });
+                let conf_s = conf_num.as_deref();
+                let tag = match (via, conf_s) {
+                    (Some(a), Some(b)) => format!("{rk} {a} {b}"),
+                    (Some(a), None) => format!("{rk} {a}"),
+                    (None, Some(b)) => format!("{rk} {b}"),
+                    (None, None) => rk.to_string(),
+                };
+                let caller = enclosing_label(r)
+                    .map(|c| format!(" in {c}"))
+                    .unwrap_or_default();
+                let snip = jstr(r, &["snippet"])
+                    .map(|s| snippet_capped(s, MAX_SITE_SNIPPET))
+                    .unwrap_or_default();
+                if snip.is_empty() {
+                    let _ = writeln!(out, "  {line}:{col}  [{tag}]{caller}");
+                } else {
+                    let _ = writeln!(out, "  {line}:{col}  [{tag}]{caller}: {snip}");
+                }
+            }
+        }
+    }
+    out.truncate(out.trim_end_matches('\n').len());
+    if v.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
+        if let Some(next) = v.get("next_offset").and_then(Value::as_u64) {
+            let _ = write!(out, "\n-- more: pass offset={next}");
+        }
+    } else if v.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+        out.push_str("\n-- truncated: candidate scan budget reached; narrow the target (id/ref/repo/path), scope, or ref_kinds");
+    }
+    if refs.iter().any(|r| jstr(r, &["resolved_by"]) == Some("compiler")) {
+        out.push_str("\n-- compiler precision: exact compiler symbol key matches (resolved_by=compiler, confidence=1.0); unknown/external compiler targets never fall back to name search");
+    }
+    out.push_str(&fallback_note(v));
+    out
+}
+
+fn node_key(v: &Value) -> Option<&str> {
+    jstr(v, &["id", "node_id", "key", "symbol_id"])
+}
+
+fn node_label(n: &Value) -> String {
+    jstr(n, &["qualified_name", "name", "label"])
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn endpoint_label(raw: Option<&Value>, node_by_key: &BTreeMap<String, &Value>) -> String {
+    match raw {
+        Some(Value::String(s)) => node_by_key
+            .get(s.as_str())
+            .map(|n| node_label(n))
+            .unwrap_or_else(|| s.clone()),
+        Some(v) if v.is_object() => node_label(v),
+        _ => "?".to_string(),
+    }
+}
+
+fn selector_brief(sel: &Value) -> String {
+    if let Some(s) = sel.as_str() {
+        return s.to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(sym) = jstr(sel, &["symbol", "qualified_name", "name"]) {
+        parts.push(sym.to_string());
+    }
+    if let Some(id) = symbol_id_of(sel) {
+        parts.push(format!("id={id}"));
+    }
+    if let Some(r) = symbol_ref_of(sel) {
+        parts.push(format!("ref={r}"));
+    }
+    if parts.is_empty() {
+        return sel.to_string();
+    }
+    if let Some(repo) = jstr(sel, &["repo"]) {
+        parts.push(format!("repo={repo}"));
+    }
+    if let Some(path) = jstr(sel, &["path"]) {
+        parts.push(format!("path={path}"));
+    }
+    parts.join(" ")
+}
+
+/// `graph_traverse`: typed nodes, witness edges and budget/pagination/fallback state.
+pub fn graph_traverse(v: &Value) -> String {
+    let empty = Vec::new();
+    let nodes = v.get("nodes").and_then(Value::as_array).unwrap_or(&empty);
+    let edges = v.get("edges").and_then(Value::as_array).unwrap_or(&empty);
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "graph: {} node{}, {} edge{}",
+        nodes.len(),
+        plural(nodes.len()),
+        edges.len(),
+        plural(edges.len())
+    );
+    if let Some(unresolved) = v
+        .get("unresolved_starts")
+        .and_then(Value::as_array)
+        .filter(|u| !u.is_empty())
+    {
+        let items: Vec<String> = unresolved
+            .iter()
+            .take(10)
+            .map(|u| match u {
+                Value::String(s) => s.clone(),
+                Value::Object(_) => selector_brief(u),
+                other => other.to_string(),
+            })
+            .collect();
+        let _ = write!(
+            out,
+            "\nunresolved starts ({}): {}",
+            unresolved.len(),
+            items.join(", ")
+        );
+    }
+    if !nodes.is_empty() {
+        out.push_str("\nnodes:");
+        let mut by_key: BTreeMap<String, &Value> = BTreeMap::new();
+        for n in nodes {
+            if let Some(k) = node_key(n) {
+                by_key.insert(k.to_string(), n);
+            }
+        }
+        for n in nodes {
+            let d = n.get("depth").and_then(Value::as_u64).unwrap_or(0);
+            let loc = symbol_location(n);
+            let id = node_key(n)
+                .map(|id| format!(" id={id}"))
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "\n  d{d} {}{}",
+                symbol_label(n),
+                if loc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {loc}")
+                }
+            );
+            let _ = write!(out, "{id}");
+        }
+    }
+    if !edges.is_empty() {
+        let mut node_by_key: BTreeMap<String, &Value> = BTreeMap::new();
+        for n in nodes {
+            for k in ["id", "node_id", "key", "symbol_id"] {
+                if let Some(s) = n.get(k).and_then(Value::as_str) {
+                    node_by_key.entry(s.to_string()).or_insert(n);
+                }
+            }
+        }
+        out.push_str("\nedges:");
+        for e in edges {
+            let d = e.get("depth").and_then(Value::as_u64).unwrap_or(1);
+            let src = endpoint_label(
+                e.get("src")
+                    .or_else(|| e.get("from"))
+                    .or_else(|| e.get("source"))
+                    .or_else(|| e.get("source_id"))
+                    .or_else(|| e.get("from_id")),
+                &node_by_key,
+            );
+            let dst = endpoint_label(
+                e.get("dst")
+                    .or_else(|| e.get("to"))
+                    .or_else(|| e.get("target"))
+                    .or_else(|| e.get("target_id"))
+                    .or_else(|| e.get("to_id")),
+                &node_by_key,
+            );
+            let et = jstr(e, &["edge_type", "kind", "type"]).unwrap_or("edge");
+            let via = jstr(e, &["resolved_by"]).unwrap_or("");
+            let conf_num = e.get("confidence").and_then(Value::as_f64).map(|c| {
+                let s = format!("{c:.2}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            });
+            let conf = match (via.is_empty(), conf_num.as_deref()) {
+                (false, Some(n)) => format!(" [{via} {n}]"),
+                (false, None) => format!(" [{via}]"),
+                (true, Some(n)) => format!(" [{n}]"),
+                (true, None) => String::new(),
+            };
+            let wit = e.get("witness").filter(|w| w.is_object()).unwrap_or(e);
+            let wloc = match (
+                jstr(wit, &["repo"]),
+                jstr(wit, &["path"]),
+                wit.get("line").and_then(Value::as_u64),
+            ) {
+                (Some(r), Some(p), Some(l)) => {
+                    let col = wit.get("col").and_then(Value::as_u64);
+                    match col {
+                        Some(c) => format!(" at {r}:{p}:{l}:{c}"),
+                        None => format!(" at {r}:{p}:{l}"),
+                    }
+                }
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "\n  d{d} {src} --{et}--> {dst}{conf}{wloc}");
+        }
+        out.truncate(out.trim_end_matches('\n').len());
+    }
+    if v.get("has_more").and_then(Value::as_bool).unwrap_or(false) {
+        if let Some(next) = v.get("next_offset").and_then(Value::as_u64) {
+            let _ = write!(out, "\n-- page incomplete: pass offset={next}");
+        }
+    }
+    if v.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+        out.push_str("\n-- truncated: a depth/node/edge/fanout budget was hit (raise budget or narrow edge_types)");
+    }
+    if edges.iter().any(|e| jstr(e, &["resolved_by"]) == Some("compiler")) {
+        out.push_str("\n-- compiler precision: exact compiler symbol key edges (resolved_by=compiler, confidence=1.0); external compiler refs without an indexed target are not followed by name");
+    }
+    out.push_str(&fallback_note(v));
+    out
+}
+
 fn human_bytes(b: u64) -> String {
     const K: f64 = 1024.0;
     let b = b as f64;
@@ -811,6 +1281,650 @@ fn human_bytes(b: u64) -> String {
     } else {
         format!("{b} B")
     }
+}
+
+/// `code_search` mode=graph: existing dense hybrid hit rows (hits converted via
+/// `GraphHit::to_hybrid_hit`, pinned exact order untouched) plus concise graph
+/// coverage, provenance, ambiguity and truncation footer lines.
+pub fn graph_hits(report: &indexio_graph_retrieval::GraphRetrievalResponse) -> String {
+    let fused: Vec<HybridHit> = report.hits.iter().map(|h| h.to_hybrid_hit()).collect();
+    let mut out = hybrid_hits(&fused, "hits");
+    let c = &report.coverage;
+    let t = &report.truncation;
+    let pinned = report.hits.iter().filter(|h| h.pinned_exact).count();
+
+    let _ = write!(
+        out,
+        "\n-- graph: {}/{} shown, {} pinned, {} graph-only ({} with graph score), scope={}, depth={}, {} ms",
+        report.returned,
+        report.total_candidates,
+        pinned,
+        c.graph_only_hit_count,
+        c.graph_hit_count,
+        c.scope,
+        c.max_depth_reached,
+        report.took_ms
+    );
+    let _ = write!(
+        out,
+        "\n-- graph legs: lex={} bm25={} sem={} (bm25_available={}, sem_available={}); origins={}, discovered={}, lex_trunc={}, seed_pool_trunc={}",
+        c.lexical_hits,
+        c.bm25_hits,
+        c.semantic_hits,
+        c.bm25_available,
+        c.semantic_available,
+        c.expansion_origins,
+        c.graph_nodes_discovered,
+        c.lexical_truncated,
+        t.seed_pool
+    );
+
+    let mut resolved_by: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut prov_kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for h in &report.hits {
+        for p in &h.provenance {
+            let kind = match p.kind {
+                indexio_graph_retrieval::ProvenanceKind::SeedLexical => "seed_lexical",
+                indexio_graph_retrieval::ProvenanceKind::SeedBm25 => "seed_bm25",
+                indexio_graph_retrieval::ProvenanceKind::SeedSemantic => "seed_semantic",
+                indexio_graph_retrieval::ProvenanceKind::SeedExactSymbol => "seed_exact",
+                indexio_graph_retrieval::ProvenanceKind::GraphEdge => "graph_edge",
+            };
+            *prov_kinds.entry(kind).or_default() += 1;
+            if !p.resolved_by.is_empty() && p.kind == indexio_graph_retrieval::ProvenanceKind::GraphEdge {
+                *resolved_by.entry(p.resolved_by.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let fmt_counts = |m: &BTreeMap<&str, usize>| -> String {
+        m.iter().map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(" ")
+    };
+    let rels: Vec<String> = c.by_relation.iter().map(|(k, n)| format!("{k}:{n}")).collect();
+    let _ = write!(
+        out,
+        "\n-- graph provenance: [{}]; relations [{}]; resolved_by [{}]; filtered_edges={}",
+        fmt_counts(&prov_kinds),
+        rels.join(" "),
+        fmt_counts(&resolved_by),
+        c.edges_filtered
+    );
+
+    if c.ambiguous_query_total > 0 || !report.ambiguous_candidates.is_empty() {
+        let shown = report.ambiguous_candidates.len();
+        let _ = write!(
+            out,
+            "\n-- graph ambiguity: {} ambiguous query symbol(s), {} of {} candidates shown (ambiguous symbol not expanded as graph origin; narrow with repo/path or pass exact handle):",
+            c.ambiguous_query_symbols,
+            shown,
+            c.ambiguous_query_total.max(shown)
+        );
+        for s in report.ambiguous_candidates.iter().take(10) {
+            let _ = write!(
+                out,
+                "\n  - {} ({})  {}:{}  id={} ref={}",
+                s.qualified_name, s.kind, s.repo, s.start_line, s.id, s.reference
+            );
+        }
+        if shown > 10 {
+            let _ = write!(out, "\n  - +{} more candidates", shown - 10);
+        }
+    }
+
+    if t.truncated {
+        let mut flags: Vec<&str> = Vec::new();
+        for (on, label) in [
+            (t.lexical_candidates, "lexical_candidates"),
+            (t.seed_pool, "seed_pool"),
+            (t.seed_origins, "seed_origins"),
+            (t.fanout, "fanout"),
+            (t.node_budget, "node_budget"),
+            (t.contribution_budget, "contribution_budget"),
+            (t.traversal_scan, "traversal_scan"),
+            (t.provenance, "provenance"),
+            (t.result_limit, "result_limit"),
+        ] {
+            if on {
+                flags.push(label);
+            }
+        }
+        let _ = write!(out, "\n-- graph truncation: {}", flags.join(", "));
+    }
+    out
+}
+
+/// `context_for_symbol`: budgeted bundle (identity, source, docs, relations with
+/// witness sites) or explicit candidates on ambiguity, with truncation metadata.
+pub fn context_for_symbol(v: &Value) -> String {
+    let empty = Vec::new();
+    let status = jstr(v, &["status"]).unwrap_or("unresolved");
+    let mut out = String::new();
+    let cands_n = v.get("candidates").and_then(Value::as_array).map_or(0, Vec::len);
+    if status == "ambiguous" || v.get("ambiguous").and_then(Value::as_bool).unwrap_or(false) {
+        let total = v.get("total_candidates").and_then(Value::as_u64).unwrap_or(cands_n as u64);
+        let _ = write!(
+            out,
+            "context: ambiguous selector — {cands_n} candidate{s} shown ({total} total); pass an exact id or ref to select one (context withheld):",
+            s = plural(cands_n)
+        );
+        write_candidates(&mut out, v, 20);
+        out.push_str(&context_footer(v));
+        out.truncate(out.trim_end_matches('\n').len());
+        return out;
+    }
+    if !v.get("resolved").and_then(Value::as_bool).unwrap_or(false) {
+        out.push_str("context: no symbol matches selector");
+        if cands_n > 0 {
+            let _ = write!(out, " ({cands_n} candidate{s}):", s = plural(cands_n));
+            write_candidates(&mut out, v, 10);
+        }
+        out.push_str(&context_footer(v));
+        out.truncate(out.trim_end_matches('\n').len());
+        return out;
+    }
+    if let Some(s) = v.get("symbol").filter(|s| s.is_object()) {
+        let _ = write!(out, "context: {}", symbol_label(s));
+        let loc = symbol_location(s);
+        if !loc.is_empty() {
+            let _ = write!(out, "  {loc}");
+        }
+        if s.get("is_test").and_then(Value::as_bool).unwrap_or(false) {
+            out.push_str("  [test]");
+        }
+        out.push('\n');
+        if let Some(id) = symbol_id_of(s) {
+            let _ = writeln!(out, "id: {id}");
+        }
+        if let Some(r) = symbol_ref_of(s) {
+            let _ = writeln!(out, "ref: {r}");
+        }
+        if let Some(sig) = jstr(s, &["signature"]).or_else(|| jstr(v, &["signature"])) {
+            let sig = snippet(sig);
+            if !sig.is_empty() {
+                let _ = writeln!(out, "sig: {sig}");
+            }
+        }
+    }
+    if let Some(src) = v.get("source").filter(|s| s.is_object()) {
+        let text = src.get("text").and_then(Value::as_str).unwrap_or("");
+        if !text.is_empty() {
+            let ret = src.get("returned_lines").and_then(Value::as_u64).unwrap_or(0);
+            let tot = src.get("total_lines").and_then(Value::as_u64).unwrap_or(ret);
+            let st = src.get("start_line").and_then(Value::as_u64).unwrap_or(1);
+            let en = src.get("end_line").and_then(Value::as_u64).unwrap_or(st);
+            let tr = if src.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+                ", truncated"
+            } else {
+                ""
+            };
+            let _ = write!(out, "source (lines {st}-{en}, {ret}/{tot} lines{tr}):\n{text}\n");
+        }
+    }
+    if let Some(docs) = v.get("docs").and_then(Value::as_array).filter(|d| !d.is_empty()) {
+        out.push_str("docs:\n");
+        for d in docs {
+            if let Some(s) = d.as_str() {
+                for line in s.trim().lines().take(40) {
+                    let _ = writeln!(out, "  {}", line.trim());
+                }
+            }
+        }
+    }
+    for (key, label) in [
+        ("callers", "callers"),
+        ("callees", "callees"),
+        ("implementations", "implementations"),
+        ("related_tests", "related tests"),
+    ] {
+        let items = v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&empty);
+        if items.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{label} ({}):", items.len());
+        for it in items {
+            let loc = symbol_location(it);
+            let _ = write!(out, "  - {}{}", symbol_label(it), if loc.is_empty() { String::new() } else { format!("  {loc}") });
+            if let Some(rel) = jstr(it, &["relation"]).or_else(|| jstr(it, &["ref_kind"])) {
+                let via = jstr(it, &["resolved_by"]).unwrap_or("");
+                let _ = write!(out, " [{rel}{}]", if via.is_empty() { String::new() } else { format!(" via {via}") });
+            }
+            if it.get("is_test").and_then(Value::as_bool).unwrap_or(false) {
+                out.push_str(" [test]");
+            }
+            if let Some(sig) = jstr(it, &["signature"]) {
+                let sig = snippet_capped(sig, 120);
+                if !sig.is_empty() {
+                    let _ = write!(out, " sig={sig}");
+                }
+            }
+            out.push('\n');
+            if let Some(sites) = it.get("sites").and_then(Value::as_array).filter(|s| !s.is_empty()) {
+                for st in sites.iter().take(2) {
+                    let sloc = symbol_location(st);
+                    let sn = snippet_capped(jstr(st, &["snippet"]).unwrap_or(""), 120);
+                    if !sloc.is_empty() {
+                        let _ = writeln!(out, "      at {sloc}: {sn}");
+                    }
+                }
+            }
+            let total_sites = it.get("total_sites").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if total_sites > 2 {
+                let _ = writeln!(out, "      (+{} more witness sites)", total_sites - 2);
+            }
+        }
+    }
+    if let Some(imports) = v.get("imports").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let _ = writeln!(out, "imports ({}):", imports.len());
+        for im in imports {
+            let module = jstr(im, &["module"]).unwrap_or("");
+            let name = jstr(im, &["imported_name"]).unwrap_or("");
+            let alias = jstr(im, &["local_alias"]).unwrap_or("");
+            let line = im.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let target = im
+                .get("resolved")
+                .and_then(Value::as_array)
+                .and_then(|r| r.first())
+                .and_then(|t| jstr(t, &["ref"]));
+            let _ = write!(out, "  - L{line} {module}::{name}");
+            if !alias.is_empty() && alias != name {
+                let _ = write!(out, " as {alias}");
+            }
+            if let Some(t) = target {
+                let _ = write!(out, " -> {t}");
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str(&context_footer(v));
+    out.truncate(out.trim_end_matches('\n').len());
+    out
+}
+
+fn context_footer(v: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(toks) = v.get("returned_tokens_estimate").and_then(Value::as_u64) {
+        let b = v.get("returned_bytes").and_then(Value::as_u64).unwrap_or(0);
+        parts.push(format!("~{toks} tok, {b}B"));
+    }
+    if let Some(tr) = v.get("truncation").filter(|t| t.is_object()) {
+        if tr.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+            let mut reasons: Vec<String> = Vec::new();
+            for (k, label) in [
+                ("token_budget", "token_budget"),
+                ("byte_budget", "byte_budget"),
+                ("source_lines", "source_lines"),
+                ("node_limit", "nodes"),
+                ("edge_limit", "edges"),
+                ("candidate_limit", "candidates"),
+                ("docs_limit", "docs"),
+                ("upstream_graph_truncated", "graph"),
+            ] {
+                if tr.get(k).and_then(Value::as_bool).unwrap_or(false) {
+                    reasons.push(label.to_string());
+                }
+            }
+            if let Some(om) = tr.get("omitted").and_then(Value::as_object).filter(|o| !o.is_empty()) {
+                let list: Vec<String> = om
+                    .iter()
+                    .map(|(k, n)| format!("{k}:{}", n.as_u64().unwrap_or(0)))
+                    .collect();
+                reasons.push(format!("omitted({})", list.join(",")));
+            }
+            parts.push(format!("truncated({})", if reasons.is_empty() { "limit".into() } else { reasons.join(",") }));
+        }
+    }
+    if v.get("provenance").and_then(|p| p.get("fallback_used")).and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("fallback_used".into());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\nmeta: {}", parts.join(" | "))
+    }
+}
+
+/// `affected_tests`: ranked tests with commands and witness paths, plus explicit
+/// ambiguity, unresolved, coverage/fallback and truncation metadata.
+pub fn affected_tests(v: &Value) -> String {
+    let empty = Vec::new();
+    let tests = v.get("tests").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&empty);
+    let roots = v.get("roots").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&empty);
+    let cov = v.get("coverage").filter(|c| c.is_object());
+    let mode = cov.and_then(|c| jstr(c, &["mode"])).unwrap_or("graph");
+    let mut out = String::new();
+    let limits: Vec<&str> = v
+        .get("limits_hit")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let _ = write!(
+        out,
+        "affected tests: {} test{s}, {r} root{r_s}; coverage={mode}",
+        tests.len(),
+        s = plural(tests.len()),
+        r = roots.len(),
+        r_s = plural(roots.len())
+    );
+    if v.get("truncated").and_then(Value::as_bool).unwrap_or(false) || !limits.is_empty() {
+        let _ = write!(out, " [truncated{}]", if limits.is_empty() { String::new() } else { format!(": {}", limits.join(", ")) });
+    }
+    out.push('\n');
+
+    if let Some(amb) = v.get("ambiguous_targets").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let _ = writeln!(
+            out,
+            "ambiguous targets ({}; candidates shown, NOT traversed — pass exact id/ref):",
+            amb.len()
+        );
+        for a in amb {
+            let sel = a.get("selector").unwrap_or(&Value::Null);
+            let total = a.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let origin = jstr(a, &["origin"]).unwrap_or("target");
+            let _ = writeln!(out, "  - {} ({origin}, {total} candidates):", selector_brief(sel));
+            if let Some(cands) = a.get("candidates").and_then(Value::as_array) {
+                for c in cands {
+                    let _ = writeln!(out, "      {}", symbol_brief(c));
+                }
+            }
+        }
+    }
+    if let Some(unres) = v.get("unresolved_targets").and_then(Value::as_array).filter(|u| !u.is_empty()) {
+        let items: Vec<String> = unres.iter().take(12).map(selector_brief).collect();
+        let _ = writeln!(out, "unresolved targets ({}): {}", unres.len(), items.join("; "));
+    }
+    if let Some(issues) = v.get("input_issues").and_then(Value::as_array).filter(|i| !i.is_empty()) {
+        let items: Vec<&str> = issues.iter().filter_map(Value::as_str).collect();
+        let _ = writeln!(out, "input issues: {}", items.join("; "));
+    }
+
+    if !roots.is_empty() {
+        out.push_str("roots:\n");
+        for r in roots {
+            let gb = if r.get("graph_backed").and_then(Value::as_bool).unwrap_or(false) { "graph" } else { "legacy" };
+            let origin = jstr(r, &["origin"]).unwrap_or("");
+            let _ = write!(out, "  - {} {}", symbol_label(r), symbol_location(r));
+            if !origin.is_empty() {
+                let _ = write!(out, " ({origin})");
+            }
+            let _ = write!(out, " [{gb}]");
+            if let Some(id) = symbol_id_of(r) {
+                let _ = write!(out, " id={id}");
+            }
+            out.push('\n');
+        }
+    }
+
+    if tests.is_empty() {
+        out.push_str("tests: none selected\n");
+    } else {
+        let total_cands = v.get("total_candidates").and_then(Value::as_u64).unwrap_or(tests.len() as u64);
+        let _ = writeln!(out, "tests ({} shown, {total_cands} candidates):", tests.len());
+        for t in tests {
+            let mk = jstr(t, &["match_kind"]).unwrap_or("match");
+            let name = jstr(t, &["qualified_name"]).or_else(|| jstr(t, &["name"])).unwrap_or("?");
+            let loc = symbol_location(t);
+            let cmd = jstr(t, &["command"]).unwrap_or("");
+            let score = t.get("score").and_then(Value::as_i64).unwrap_or(0);
+            let depth = t.get("min_depth").and_then(Value::as_u64).unwrap_or(0);
+            let pkg = jstr(t, &["package"]).unwrap_or("");
+            let _ = write!(out, "  - {name} {loc} [{mk} score={score} depth={depth}");
+            if !pkg.is_empty() {
+                let _ = write!(out, " pkg={pkg}");
+            }
+            out.push(']');
+            if !cmd.is_empty() {
+                let _ = write!(out, " cmd={cmd}");
+            }
+            out.push('\n');
+            if let Some(wps) = t.get("witness_paths").and_then(Value::as_array).filter(|w| !w.is_empty()) {
+                let paths: Vec<&str> = wps.iter().filter_map(Value::as_str).take(3).collect();
+                if !paths.is_empty() {
+                    let _ = writeln!(out, "      via {}", paths.join(" | "));
+                }
+            }
+        }
+    }
+
+    if let Some(ch) = v.get("change_coverage").and_then(Value::as_array).filter(|c| !c.is_empty()) {
+        out.push_str("changes:\n");
+        for c in ch {
+            let repo = jstr(c, &["repo"]).unwrap_or("");
+            let path = jstr(c, &["path"]).unwrap_or("");
+            let st = jstr(c, &["status"]).unwrap_or("");
+            let n = c.get("mapped_symbol_count").and_then(Value::as_u64).unwrap_or(0);
+            let _ = writeln!(out, "  - {repo}:{path} {st} (roots={n})");
+        }
+    }
+    if let Some(c) = cov {
+        let mut s = format!(
+            "coverage: mode={mode} graph_roots={} legacy_roots={}",
+            c.get("graph_backed_roots").and_then(Value::as_u64).unwrap_or(0),
+            c.get("legacy_roots").and_then(Value::as_u64).unwrap_or(0)
+        );
+        if c.get("fallback_used").and_then(Value::as_bool).unwrap_or(false) {
+            let reasons: Vec<&str> = c
+                .get("fallback_reasons")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let _ = write!(s, " fallback={}", if reasons.is_empty() { "used".to_string() } else { reasons.join("; ") });
+        }
+        if c.get("coverage_scan_truncated").and_then(Value::as_bool).unwrap_or(false) {
+            s.push_str(" coverage_scan_truncated");
+        }
+        if let Some(trav) = v.get("traversal").filter(|t| t.is_object()) {
+            let _ = write!(
+                s,
+                " | walked {} nodes / {} edges",
+                trav.get("nodes_processed").and_then(Value::as_u64).unwrap_or(0),
+                trav.get("edges_processed").and_then(Value::as_u64).unwrap_or(0)
+            );
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out.truncate(out.trim_end_matches('\n').len());
+    out
+}
+
+fn service_graph_opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn service_graph_fact_brief(row: &Value) -> String {
+    let fact = &row["fact"];
+    let meta = &fact["meta"];
+    let loc = &meta["location"];
+    let repo = service_graph_opt_str(loc, "repo").unwrap_or("?");
+    let path = service_graph_opt_str(loc, "path").unwrap_or("?");
+    let line = loc["range"]["start"]["line"].as_u64().unwrap_or(0);
+    let kind = service_graph_opt_str(fact, "kind").unwrap_or("?");
+    let detail = match kind {
+        "http_route" => {
+            let host = service_graph_opt_str(fact, "host")
+                .map(|h| format!(" host={h}"))
+                .unwrap_or_default();
+            format!(
+                "http {} {} {}{}{host} fw={}",
+                service_graph_opt_str(fact, "direction").unwrap_or("?"),
+                service_graph_opt_str(fact, "method").unwrap_or("*"),
+                service_graph_opt_str(fact, "path").unwrap_or("?"),
+                "",
+                service_graph_opt_str(meta, "framework").unwrap_or("?")
+            )
+        }
+        "rpc" => format!(
+            "rpc {} {}{} proto={}",
+            service_graph_opt_str(fact, "direction").unwrap_or("?"),
+            service_graph_opt_str(fact, "service").unwrap_or("?"),
+            service_graph_opt_str(fact, "method")
+                .map(|m| format!(".{m}"))
+                .unwrap_or_default(),
+            service_graph_opt_str(fact, "protocol").unwrap_or("?")
+        ),
+        "dependency_injection" => format!(
+            "di {} key={} impl={}",
+            service_graph_opt_str(fact, "direction").unwrap_or("?"),
+            service_graph_opt_str(fact, "key").unwrap_or("?"),
+            service_graph_opt_str(fact, "implementation").unwrap_or("-")
+        ),
+        "config" => format!(
+            "config {} key={} env={}",
+            service_graph_opt_str(fact, "direction").unwrap_or("?"),
+            service_graph_opt_str(fact, "key").unwrap_or("?"),
+            service_graph_opt_str(fact, "env_key").unwrap_or("-")
+        ),
+        "sql" => format!(
+            "sql {} {} table={}",
+            service_graph_opt_str(fact, "direction").unwrap_or("?"),
+            service_graph_opt_str(fact, "operation").unwrap_or("?"),
+            service_graph_opt_str(fact, "table").unwrap_or("?")
+        ),
+        other => other.to_string(),
+    };
+    format!(
+        "{} {repo}:{path}:{line} {detail} prec={}",
+        service_graph_opt_str(row, "fact_id").unwrap_or("?"),
+        service_graph_opt_str(meta, "precision").unwrap_or("heuristic")
+    )
+}
+
+/// `service_graph`: heuristic/ambiguity/load metadata plus compact lookup, match, trace, or issue rows.
+pub fn service_graph(v: &Value) -> String {
+    let meta = &v["meta"];
+    let result = &v["result"];
+    let load = &meta["load"];
+    let b = |key: &str| meta[key].as_bool().unwrap_or(false);
+    let n = |obj: &Value, key: &str| obj[key].as_u64().unwrap_or(0);
+    let s = |key: &str| service_graph_opt_str(meta, key).unwrap_or("-");
+    let mut out = format!(
+        "service_graph op={} prec={} ambiguous={} truncated={} status={} view={}/{} docs={}/{} missing={} rejected={} issues={}/{} facts={} graph_reused={}",
+        service_graph_opt_str(v, "op").unwrap_or("?"),
+        s("precision"),
+        b("ambiguous"),
+        b("truncated"),
+        s("match_status"),
+        n(&meta["view"], "generation"),
+        n(&meta["view"], "acl_generation"),
+        n(load, "loaded_service_docs"),
+        n(load, "visible_files"),
+        n(load, "missing_service_docs"),
+        n(load, "rejected_service_docs"),
+        meta["issues"].as_array().map_or(0, Vec::len),
+        n(load, "rejected_service_docs"),
+        n(load, "fact_count"),
+        b("graph_reused")
+    );
+
+    if let Some(items) = result.get("items").and_then(Value::as_array) {
+        for item in items {
+            let _ = writeln!(out, "\nF {}", service_graph_fact_brief(item));
+        }
+        let next_cursor = result["next_cursor"].as_str().unwrap_or("-");
+        let _ = write!(
+            out,
+            "\npage offset={} limit={} total={} lower_bound={} has_more={} results_truncated={} next_cursor={next_cursor}",
+            n(result, "offset"),
+            n(result, "limit"),
+            n(result, "total"),
+            result["total_is_lower_bound"].as_bool().unwrap_or(false),
+            result["has_more"].as_bool().unwrap_or(false),
+            result["results_truncated"].as_bool().unwrap_or(false),
+        );
+    } else if result.get("status").is_some() {
+        if let Some(source) = result.get("source").filter(|v| v.is_object()) {
+            let _ = write!(out, "\nS {}", service_graph_fact_brief(source));
+        }
+        for c in result["candidates"].as_array().into_iter().flatten() {
+            let reasons: Vec<&str> = c["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(3)
+                .collect();
+            let _ = write!(
+                out,
+                "\nC score={} {} why={}",
+                c["score"].as_u64().unwrap_or(0),
+                service_graph_fact_brief(c),
+                reasons.join(";")
+            );
+        }
+        let _ = write!(
+            out,
+            "\nmatch supported_source={} compatible={} shown={} candidates_truncated={}",
+            result["supported_source"].as_bool().unwrap_or(false),
+            n(result, "compatible_count"),
+            result["candidates"].as_array().map_or(0, Vec::len),
+            result["candidates_truncated"].as_bool().unwrap_or(false)
+        );
+    } else if let Some(nodes) = result.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            let _ = write!(
+                out,
+                "\nN d{} {}",
+                node["depth"].as_u64().unwrap_or(0),
+                service_graph_fact_brief(node)
+            );
+        }
+        for edge in result["edges"].as_array().into_iter().flatten() {
+            let why = edge["reasons"]
+                .as_array()
+                .and_then(|r| r.first())
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let _ = write!(
+                out,
+                "\nE {} {} -> {} prec={} ({why})",
+                service_graph_opt_str(edge, "kind").unwrap_or("?"),
+                service_graph_opt_str(edge, "source_fact_id").unwrap_or("?"),
+                service_graph_opt_str(edge, "target_fact_id").unwrap_or("?"),
+                service_graph_opt_str(edge, "precision").unwrap_or("heuristic")
+            );
+        }
+        let missing: Vec<&str> = result["missing_start_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(8)
+            .collect();
+        let reasons: Vec<&str> = result["truncation_reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let _ = write!(
+            out,
+            "\ntrace depth={} nodes={} edges={} reasons={} missing_starts={}",
+            n(result, "depth_reached"),
+            nodes.len(),
+            result["edges"].as_array().map_or(0, Vec::len),
+            reasons.join(","),
+            missing.join(",")
+        );
+    }
+
+    let rejected = n(load, "rejected_service_docs");
+    if rejected > 0 {
+        let _ = write!(
+            out,
+            "\nservice_doc issues (rejected={rejected}, issues_truncated={}):",
+            meta["issues_truncated"].as_bool().unwrap_or(false)
+        );
+        for issue in meta["issues"].as_array().into_iter().flatten() {
+            let _ = write!(
+                out,
+                "\n! {} {}:{} {}",
+                service_graph_opt_str(issue, "kind").unwrap_or("?"),
+                service_graph_opt_str(issue, "repo").unwrap_or("?"),
+                service_graph_opt_str(issue, "path").unwrap_or("?"),
+                service_graph_opt_str(issue, "detail").unwrap_or("")
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -960,5 +2074,157 @@ mod tests {
         assert_eq!(human_bytes(10), "10 B");
         assert_eq!(human_bytes(2048), "2 KB");
         assert_eq!(human_bytes(11_323_949), "10.8 MB");
+    }
+
+    fn sym_json(name: &str, q: &str, repo: &str, path: &str, s: u64, e: u64) -> serde_json::Value {
+        serde_json::json!({
+            "id": format!("sym_{name}_{s}"), "ref": format!("{repo}:{path}:{s}-{e}"),
+            "name": name, "qualified_name": q, "kind": "fn", "repo": repo, "path": path,
+            "start_line": s, "end_line": e, "col": 0, "signature": format!("fn {name}()"),
+        })
+    }
+
+    #[test]
+    fn resolve_symbol_text_renders_handle_and_candidates() {
+        let sym = sym_json("foo", "Foo::foo", "alpha", "src/a.rs", 3, 8);
+        let one = resolve_symbol(&serde_json::json!({
+            "resolved": true, "ambiguous": false, "symbol": sym, "fallback_used": false,
+        }));
+        assert!(one.contains("Foo::foo (fn)  alpha:src/a.rs:3-8"), "{one}");
+        assert!(one.contains("id: sym_foo_3"), "{one}");
+        assert!(one.contains("ref: alpha:src/a.rs:3-8"), "{one}");
+        assert!(one.contains("sig: fn foo()"), "{one}");
+
+        let amb = resolve_symbol(&serde_json::json!({
+            "resolved": false, "ambiguous": true,
+            "candidates": [sym_json("run", "Foo::run", "alpha", "src/a.rs", 2, 4), sym_json("run", "Bar::run", "beta", "src/b.rs", 5, 7)],
+            "total": 2, "fallback_used": true,
+        }));
+        assert!(amb.starts_with("ambiguous symbol selector:"), "{amb}");
+        assert!(
+            amb.contains("Foo::run") && amb.contains("Bar::run") && amb.contains("id=sym_run_5"),
+            "{amb}"
+        );
+        assert!(amb.contains("fallback used"), "{amb}");
+    }
+
+    #[test]
+    fn find_references_text_withholds_ambiguous_and_formats_columns() {
+        let sym = sym_json("run", "Foo::run", "alpha", "src/a.rs", 2, 4);
+        let amb = find_references(&serde_json::json!({
+            "resolved": false, "ambiguous": true, "symbol": null, "candidates": [sym], "references": [],
+        }));
+        assert!(amb.contains("references withheld"), "{amb}");
+        assert!(!amb.contains("src/caller.rs"), "{amb}");
+
+        let body = find_references(&serde_json::json!({
+            "resolved": true, "ambiguous": false, "symbol": sym,
+            "references": [{
+                "repo": "alpha", "path": "src/caller.rs", "line": 9, "col": 12, "ref_kind": "call",
+                "enclosing": "caller_a",
+                "resolved_by": "receiver", "confidence": 0.95, "snippet": "   foo.run()  ",
+            }],
+            "total": 1, "returned": 1, "scope": "repo", "has_more": true, "next_offset": 1,
+            "fallback_used": true, "legacy_candidate_files": 3,
+        }));
+        assert!(
+            body.contains("references of Foo::run (fn): 1 shown of 1 (scope repo)"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "alpha:src/caller.rs\n  9:12  [call receiver 0.95] in caller_a: foo.run()"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("offset=1") && body.contains("3 legacy candidate files"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn graph_traverse_text_labels_endpoints_and_budget_flags() {
+        let body = graph_traverse(&serde_json::json!({
+            "starts": ["sym_a"],
+            "nodes": [
+                {"id": "n1", "name": "run", "qualified_name": "Foo::run", "kind": "method", "repo": "alpha", "path": "src/a.rs", "start_line": 2, "end_line": 4, "depth": 0},
+                {"id": "n2", "name": "caller_a", "qualified_name": "caller_a", "kind": "fn", "repo": "alpha", "path": "src/caller.rs", "start_line": 8, "end_line": 11, "depth": 1},
+            ],
+            "edges": [
+                {"src": "n2", "dst": "n1", "edge_type": "calls", "depth": 1, "confidence": 1.0, "repo": "alpha", "path": "src/caller.rs", "line": 9, "col": 3},
+            ],
+            "truncated": true, "fallback_used": false, "has_more": true, "next_offset": 1,
+            "unresolved_starts": [],
+        }));
+        assert!(body.contains("graph: 2 nodes, 1 edge"), "{body}");
+        assert!(
+            body.contains("d0 Foo::run (method) alpha:src/a.rs:2-4 id=n1"),
+            "{body}"
+        );
+        assert!(
+            body.contains("d1 caller_a --calls--> Foo::run [1] at alpha:src/caller.rs:9:3"),
+            "{body}"
+        );
+        assert!(
+            body.contains("offset=1") && body.contains("-- truncated:"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn graph_text_unresolved_selectors_and_reference_scan_footer() {
+        let body = graph_traverse(&serde_json::json!({
+            "nodes": [], "edges": [], "unresolved_starts": [
+                {"symbol": "missing_qualified_fn", "repo": "alpha"},
+                {"id": "s0123456789abcdef0123456789abcdef"},
+            ],
+        }));
+        let line = body
+            .lines()
+            .find(|l| l.starts_with("unresolved starts"))
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(line.contains("missing_qualified_fn") && line.contains("repo=alpha"), "{line}");
+        assert!(line.contains("id=s0123456789abcdef0123456789abcdef"), "{line}");
+        assert!(!line.contains('?'), "{line}");
+
+        let refs = find_references(&serde_json::json!({
+            "resolved": true, "ambiguous": false, "symbol": null,
+            "references": [], "total": 0, "truncated": true, "has_more": false,
+        }));
+        assert!(refs.contains("candidate scan budget"), "{refs}");
+        assert!(!refs.contains("raise limit"), "{refs}");
+    }
+
+    #[test]
+    fn service_graph_text_shows_metadata_rows_and_issues() {
+        let v = serde_json::json!({
+            "op": "match_fact",
+            "result": {
+                "status": "ambiguous",
+                "supported_source": true,
+                "compatible_count": 2,
+                "candidates_truncated": false,
+                "candidates": [{
+                    "fact_id": "sg_1", "score": 140, "reasons": ["exact route"],
+                    "fact": {
+                        "kind": "http_route", "direction": "server", "method": "GET", "path": "/u/{}",
+                        "meta": {"location": {"repo": "r", "path": "a.py", "range": {"start": {"line": 2}}}, "framework": "fastapi", "precision": "heuristic"}
+                    }
+                }]
+            },
+            "meta": {
+                "precision": "heuristic", "ambiguous": true, "truncated": false, "match_status": "ambiguous",
+                "view": {"generation": 2, "acl_generation": 3},
+                "load": {"visible_files": 2, "loaded_service_docs": 1, "missing_service_docs": 0, "rejected_service_docs": 1, "fact_count": 3, "graph_reused": true},
+                "issues": [{"kind": "invalid_json_or_checksum", "repo": "r", "path": "bad.py", "detail": "checksum mismatch"}],
+                "issues_truncated": false
+            }
+        });
+        let text = service_graph(&v);
+        assert!(text.contains("ambiguous=true") && text.contains("prec=heuristic"), "{text}");
+        assert!(text.contains("status=ambiguous") && text.contains("C score=140"), "{text}");
+        assert!(text.contains("invalid_json_or_checksum r:bad.py"), "{text}");
+        assert!(!text.contains("\"value\""), "{text}");
     }
 }

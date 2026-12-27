@@ -181,16 +181,8 @@ pub mod verify {
             find_offsets_cs(content, needle, max_hits, &mut offsets);
         } else if needle.is_ascii() {
             // ASCII needle: aho-corasick with ASCII case folding.
-            if let Ok(ac) = aho_corasick::AhoCorasick::builder()
-                .ascii_case_insensitive(true)
-                .build([needle])
-            {
-                for m in ac.find_overlapping_iter(content) {
-                    offsets.push(m.start());
-                    if offsets.len() >= max_hits {
-                        break;
-                    }
-                }
+            if let Some(ac) = build_ascii_ci_ac(needle) {
+                find_offsets_ac(&ac, content, max_hits, &mut offsets);
             } else {
                 find_offsets_ci(content, needle, max_hits, &mut offsets);
             }
@@ -199,6 +191,103 @@ pub mod verify {
             find_offsets_ci(content, needle, max_hits, &mut offsets);
         }
         offsets_to_line_cols(content, offsets)
+    }
+
+    fn build_ascii_ci_ac(needle: &[u8]) -> Option<aho_corasick::AhoCorasick> {
+        #[cfg(test)]
+        AC_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+        aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([needle])
+            .ok()
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static AC_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ac_build_count() -> usize {
+        AC_BUILD_COUNT.with(std::cell::Cell::get)
+    }
+
+    fn find_offsets_ac(
+        ac: &aho_corasick::AhoCorasick,
+        content: &[u8],
+        max_hits: usize,
+        out: &mut Vec<usize>,
+    ) {
+        for m in ac.find_overlapping_iter(content) {
+            out.push(m.start());
+            if out.len() >= max_hits {
+                break;
+            }
+        }
+    }
+
+    /// A literal with its match strategy (and ASCII case-insensitive
+    /// Aho-Corasick automaton) prepared once and reusable across documents.
+    ///
+    /// Build one per query literal (e.g. stored alongside precompiled
+    /// regexes in the per-query verify context) and call [`PreparedLiteral::find`]
+    /// on each candidate document. Matching semantics — overlapping hits
+    /// capped at `max_hits`, ASCII-only case folding, (1-based line, 0-based
+    /// byte column) output — are identical to [`find_literal`].
+    #[derive(Clone, Debug)]
+    pub struct PreparedLiteral {
+        needle: Vec<u8>,
+        case_insensitive: bool,
+        ac: Option<aho_corasick::AhoCorasick>,
+    }
+
+    impl PreparedLiteral {
+        /// Prepare `needle`. ASCII case-insensitive needles build their
+        /// automaton here once; case-sensitive and non-ASCII needles keep
+        /// their direct `memchr` scan paths.
+        pub fn new(needle: &[u8], case_insensitive: bool) -> Self {
+            let ac = if case_insensitive && needle.is_ascii() && !needle.is_empty() {
+                build_ascii_ci_ac(needle)
+            } else {
+                None
+            };
+            Self {
+                needle: needle.to_vec(),
+                case_insensitive,
+                ac,
+            }
+        }
+
+        /// Find matches as (1-based line, 0-based col), capped at `max_hits`.
+        pub fn find(&self, content: &[u8], max_hits: usize) -> Vec<(u32, u32)> {
+            let mut offsets: Vec<usize> = Vec::new();
+            self.push_offsets(content, max_hits, &mut offsets);
+            offsets_to_line_cols(content, offsets)
+        }
+
+        /// Ascending match byte offsets (overlapping), capped at `max_hits`.
+        pub fn find_offsets(&self, content: &[u8], max_hits: usize) -> Vec<usize> {
+            let mut offsets: Vec<usize> = Vec::new();
+            self.push_offsets(content, max_hits, &mut offsets);
+            offsets.sort_unstable();
+            offsets
+        }
+
+        fn push_offsets(&self, content: &[u8], max_hits: usize, out: &mut Vec<usize>) {
+            if self.needle.is_empty()
+                || self.needle.len() > content.len()
+                || max_hits == 0
+            {
+                return;
+            }
+            if !self.case_insensitive {
+                find_offsets_cs(content, &self.needle, max_hits, out);
+            } else if let Some(ac) = &self.ac {
+                find_offsets_ac(ac, content, max_hits, out);
+            } else {
+                find_offsets_ci(content, &self.needle, max_hits, out);
+            }
+        }
     }
 
     /// Case-sensitive occurrence offsets (ascending), via memchr on the
@@ -373,6 +462,50 @@ pub mod verify {
         required_literals(pattern).map(|l| (l, false))
     }
 
+    /// Required substring literals of `pattern` as a disjunction: `Some(lits)`
+    /// guarantees that every match of `pattern` contains at least one byte
+    /// string in `lits` somewhere in the match (and therefore anywhere in a
+    /// haystack containing a match). `lits` is sorted longest first, deduped,
+    /// non-empty, and has at most [`MAX_LITERALS`] entries.
+    ///
+    /// Unlike [`required_literals`] (guaranteed match prefixes, verbatim case
+    /// only) and [`prefilter_literals`] (its leading-`(?i)` extension), this
+    /// uses `regex-syntax`'s literal `Extractor` to also find prefix/suffix
+    /// guarantees behind leading/trailing wildcards (e.g. `.*foo` yields
+    /// `foo`) and expands small case-folded classes into their verbatim byte
+    /// variants (so `lits` are always matched case-sensitively).
+    ///
+    /// Returns `None` when no non-empty literal is guaranteed for every
+    /// branch (including patterns that can match the empty string, or
+    /// branches like `(?i)` classes too wide to enumerate), when the sequence
+    /// is infinite or exceeds [`MAX_LITERALS`], or on invalid syntax.
+    pub fn required_substring_literals(pattern: &str) -> Option<Vec<Vec<u8>>> {
+        use regex_syntax::hir::literal::{ExtractKind, Extractor};
+        let hir = regex_syntax::ParserBuilder::new()
+            .utf8(false)
+            .build()
+            .parse(pattern)
+            .ok()?;
+        for kind in [ExtractKind::Prefix, ExtractKind::Suffix] {
+            let seq = Extractor::new().kind(kind).extract(&hir);
+            let Some(lits) = seq.literals() else {
+                continue;
+            };
+            if lits.is_empty() || lits.len() > MAX_LITERALS || lits.iter().any(|l| l.is_empty()) {
+                continue;
+            }
+            let mut out: Vec<Vec<u8>> = lits.iter().map(|l| l.as_bytes().to_vec()).collect();
+            out.sort();
+            out.dedup();
+            if out.len() > MAX_LITERALS {
+                continue;
+            }
+            out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            return Some(out);
+        }
+        None
+    }
+
     /// Guaranteed literal prefixes of `hir`: `Some(list)` means every match
     /// of `hir` starts with at least one string in `list`; `None` means
     /// nothing is guaranteed. The list never contains empty strings (a
@@ -523,7 +656,10 @@ pub mod verify {
 #[cfg(test)]
 mod tests {
     use super::grams::{extract, grams_of, CommonGrams, MAX_DOC_BYTES, MAX_GRAM_LEN};
-    use super::verify::{find_literal, find_regex, line_col, required_literals, MAX_LITERALS};
+    use super::verify::{
+        find_literal, find_regex, line_col, required_literals, required_substring_literals,
+        ac_build_count, PreparedLiteral, MAX_LITERALS,
+    };
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
@@ -911,5 +1047,322 @@ fn main() {
         assert_eq!(line_col(content, 6), (2, 3)); // '\n' of CRLF
         assert_eq!(line_col(content, 7), (3, 0)); // 'e'
         assert_eq!(line_col(content, 100), (3, 2)); // clamped to end
+    }
+
+    // ---------- prepared literal ----------
+
+    fn assert_prepared_eq(
+        content: &[u8],
+        needle: &[u8],
+        ci: bool,
+        max_hits: usize,
+    ) {
+        let expected = find_literal(content, needle, ci, max_hits);
+        let prepared = PreparedLiteral::new(needle, ci);
+        let got = prepared.find(content, max_hits);
+        assert_eq!(
+            got, expected,
+            "prepared mismatch: needle={needle:?} ci={ci} max_hits={max_hits} content={content:?}"
+        );
+        let offs = prepared.find_offsets(content, max_hits);
+        assert!(offs.windows(2).all(|w| w[0] <= w[1]), "offsets not ascending");
+        assert!(offs.len() <= max_hits);
+        if needle.is_empty() || needle.len() > content.len() {
+            assert!(offs.is_empty());
+        }
+        let via_line_col: Vec<(u32, u32)> = offs
+            .iter()
+            .map(|&o| line_col(content, o as u32))
+            .collect();
+        assert_eq!(via_line_col, expected);
+    }
+
+    #[test]
+    fn prepared_literal_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PreparedLiteral>();
+    }
+
+    #[test]
+    fn prepared_literal_equivalence_edge_cases() {
+        let contents: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"aaaa".to_vec(),
+            b"abababab".to_vec(),
+            b"Foo BAR foo\nfOo\n".to_vec(),
+            b"AbAb\naBaB\nABAB\nabab".to_vec(),
+            "héllo wörld\r\nsecönd héllo\r\nSÉSÉ sésé SaSÉ\n".as_bytes().to_vec(),
+            b"line1\n\n\nline4\r\nline5\r\n".to_vec(),
+            b"xx FO\x80 yy fo\x80".to_vec(),
+            vec![b'\n'; 500],
+            b"\x00\xff\xfe foo FOO\n\0bar".to_vec(),
+        ];
+        let needles: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"a".to_vec(),
+            b"aa".to_vec(),
+            b"aaa".to_vec(),
+            b"aba".to_vec(),
+            b"abab".to_vec(),
+            b"foo".to_vec(),
+            b"FOO".to_vec(),
+            b"\n".to_vec(),
+            b"\r\n".to_vec(),
+            b"\n\n".to_vec(),
+            b"\x00".to_vec(),
+            "héllo".as_bytes().to_vec(),
+            "sésé".as_bytes().to_vec(),
+            "sAsÉ".as_bytes().to_vec(),
+            b"fo\x80".to_vec(),
+            b"needle-longer-than-content".to_vec(),
+        ];
+        for content in &contents {
+            for needle in &needles {
+                for ci in [false, true] {
+                    for max_hits in [0, 1, 2, 3, 10, usize::MAX] {
+                        assert_prepared_eq(content, needle, ci, max_hits);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_literal_equivalence_randomized() {
+        let mut rng = StdRng::seed_from_u64(0x9E37_79B9);
+        let alphabet = b"aAbBcCdDeE01 _\n\r\x80\xff";
+        for _ in 0..4000 {
+            let content_len = rng.gen_range(0..200);
+            let content: Vec<u8> = (0..content_len)
+                .map(|_| alphabet[rng.gen_range(0..alphabet.len())])
+                .collect();
+            let needle_len = rng.gen_range(0..12);
+            let needle: Vec<u8> = (0..needle_len)
+                .map(|_| alphabet[rng.gen_range(0..alphabet.len())])
+                .collect();
+            let ci = rng.gen_bool(0.5);
+            let max_hits = [0, 1, 2, 5, 32, usize::MAX][rng.gen_range(0..6)];
+            assert_prepared_eq(&content, &needle, ci, max_hits);
+        }
+        // Non-ASCII UTF-8 needles (multi-byte boundaries and partial bytes).
+        let uni_needles: Vec<Vec<u8>> = vec![
+            "é".as_bytes().to_vec(),
+            "É".as_bytes().to_vec(),
+            "こんにちは".as_bytes().to_vec(),
+            "🦀".as_bytes().to_vec(),
+            vec![0x83], // trailing byte of こんにちは's ん etc.
+        ];
+        for _ in 0..500 {
+            let content: Vec<u8> = (0..rng.gen_range(0..80))
+                .map(|_| *uni_needles[rng.gen_range(0..uni_needles.len())].last().unwrap())
+                .collect();
+            for n in &uni_needles {
+                for ci in [false, true] {
+                    assert_prepared_eq(&content, n, ci, 7);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_literal_builds_automaton_once_and_reuses_it() {
+        let before = ac_build_count();
+        let prepared = PreparedLiteral::new(b"needle", true);
+        let after_new = ac_build_count();
+        assert_eq!(after_new - before, 1, "one automaton build at construction");
+
+        // Non-AC strategies must not build an automaton at all.
+        let _cs = PreparedLiteral::new(b"needle", false);
+        let _non_ascii_ci = PreparedLiteral::new("héllo".as_bytes(), true);
+        let _empty_ci = PreparedLiteral::new(b"", true);
+        assert_eq!(ac_build_count(), after_new);
+
+        // Simulate a query verifying thousands of candidate documents.
+        let docs: Vec<Vec<u8>> = (0..10_000usize)
+            .map(|i| {
+                let mut doc = format!("doc {i}\nintro line\n").into_bytes();
+                doc.extend_from_slice(if i % 2 == 0 { b"NEEDLE here" } else { b"nothing" });
+                doc.extend_from_slice(b"\nneedle again\n");
+                doc
+            })
+            .collect();
+
+        let before_prepared = ac_build_count();
+        for (i, doc) in docs.iter().enumerate() {
+            let got = prepared.find(doc, 10);
+            if i % 2 == 0 {
+                assert_eq!(got, vec![(3, 0), (4, 0)]);
+            } else {
+                assert_eq!(got, vec![(4, 0)]);
+            }
+        }
+        assert_eq!(
+            ac_build_count(),
+            before_prepared,
+            "no automaton rebuilds across 10,000 candidate documents"
+        );
+
+        // Contrast: 100 find_literal calls each rebuild the automaton, and
+        // their output matches the single prepared matcher.
+        let before_unprepared = ac_build_count();
+        for doc in docs.iter().take(100) {
+            assert_eq!(prepared.find(doc, 10), find_literal(doc, b"needle", true, 10));
+        }
+        assert_eq!(ac_build_count() - before_unprepared, 100);
+    }
+
+    #[test]
+    fn prepared_literal_reuse_benchmark() {
+        use std::time::Instant;
+        let needle = b"requiredLiteral";
+        let needle_mixed = b"RequiredLiteral";
+        // 2000 candidate files of 4 KiB each (~8 MiB scanned per pass).
+        let docs: Vec<Vec<u8>> = (0..2000)
+            .map(|i| {
+                let mut d = Vec::with_capacity(4096);
+                while d.len() < 4096 {
+                    d.extend_from_slice(
+                        b"fn compute_value(x: usize) -> usize { x * 3 + 1 } // ordinary source text\n",
+                    );
+                }
+                if i % 3 == 0 {
+                    d.extend_from_slice(needle_mixed);
+                    d.extend_from_slice(b"\n");
+                }
+                d.truncate(4096);
+                d
+            })
+            .collect();
+
+        let iters = 5;
+        let mut best_find_literal = f64::MAX;
+        let mut best_prepared = f64::MAX;
+        let mut total_expected = 0usize;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut hits = 0usize;
+            for d in &docs {
+                hits += find_literal(d, needle, true, 100).len();
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            best_find_literal = best_find_literal.min(dt);
+            total_expected = hits;
+        }
+        let prepared = PreparedLiteral::new(needle, true);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let mut hits = 0usize;
+            for d in &docs {
+                hits += prepared.find(d, 100).len();
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            best_prepared = best_prepared.min(dt);
+            assert_eq!(hits, total_expected);
+        }
+        eprintln!(
+            "prepared_literal benchmark: {} docs x {} iters; find_literal (rebuild per doc) best {:.3} ms; PreparedLiteral (build once) best {:.3} ms; speedup {:.2}x",
+            docs.len(),
+            iters,
+            best_find_literal * 1000.0,
+            best_prepared * 1000.0,
+            best_find_literal / best_prepared
+        );
+    }
+
+    // ---------- required_substring_literals ----------
+
+    #[test]
+    fn required_substring_literals_basic() {
+        assert_eq!(
+            required_substring_literals(r".*foo"),
+            Some(vec![b"foo".to_vec()])
+        );
+        assert_eq!(
+            required_substring_literals(r"foo.*"),
+            Some(vec![b"foo".to_vec()])
+        );
+        assert_eq!(required_substring_literals(""), None);
+        assert_eq!(required_substring_literals(".*"), None);
+        assert_eq!(required_substring_literals("foo|.*"), None);
+        assert_eq!(required_substring_literals("(unclosed"), None);
+        // Every returned literal is non-empty.
+        if let Some(lits) = required_substring_literals("(?i)foo") {
+            assert!(lits.iter().all(|l| !l.is_empty()));
+        }
+    }
+
+    #[test]
+    fn required_substring_literals_soundness_property() {
+        // For every regex match produced by the real regex engine (multi-line
+        // mode, as in compile_regex), at least one returned literal must occur
+        // verbatim inside the matched span (and hence in the haystack).
+        let patterns = [
+            r"foo",
+            r".*foo",
+            r"foo.*",
+            r"foo.*bar",
+            r".*foo.*bar.*",
+            r"(foo|bar|baz)qux",
+            r"(foo|bar).*",
+            r"^foo\d+bar$",
+            r"(?i)foo",
+            r"(?i)(foo|bar)",
+            r"(?i)k",
+            r"foo|bar",
+            r"(a|b){2,4}c",
+            r"\bword\b",
+            r"ab+c",
+            r"[a-z]{2}end",
+            r"end[a-z]{2}",
+            r"(\n|x)tail",
+            r"héllo.*wörld",
+            r"foo|",
+            r"(?:x?|)needle",
+            r"prefix.*",
+            r".*suffix",
+            r"(?:foo|foobar)baz",
+        ];
+        let mut haystacks: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"foo".to_vec(),
+            b"xxfooyy".to_vec(),
+            b"line1\nfoo123bar\nlastfoo".to_vec(),
+            b"BARqux and bazqux and quxfoo".to_vec(),
+            b"\nneedle".to_vec(),
+            b"xxneedle".to_vec(),
+            b"word words sword word.".to_vec(),
+            "héllo wörld".as_bytes().to_vec(),
+            b"K k \xE2\x84\xAA".to_vec(), // includes Kelvin sign
+        ];
+        let mut rng = StdRng::seed_from_u64(77);
+        for _ in 0..300 {
+            let words = [
+                "foo", "FOO", "Foo", "bar", "baz", "qux", "end", "ab", "c", "word",
+                "needle", "tail", "prefix", "suffix", "\n", "\r\n", " ", "K", "k",
+            ];
+            let mut s = String::new();
+            for _ in 0..rng.gen_range(0..20) {
+                s.push_str(words[rng.gen_range(0..words.len())]);
+            }
+            haystacks.push(s.into_bytes());
+        }
+        for pattern in patterns {
+            let re = super::verify::compile_regex(pattern).unwrap();
+            if let Some(lits) = required_substring_literals(pattern) {
+                assert!(!lits.is_empty(), "empty list for {pattern}");
+                assert!(lits.len() <= MAX_LITERALS);
+                assert!(lits.iter().all(|l| !l.is_empty()));
+                for h in &haystacks {
+                    for m in re.find_iter(h) {
+                        let span = &h[m.start()..m.end()];
+                        assert!(
+                            lits.iter().any(|l| span.windows(l.len()).any(|w| w == l)),
+                            "unsound literals {lits:?} for pattern {pattern:?}: match {:?} lacks all literals",
+                            String::from_utf8_lossy(span)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

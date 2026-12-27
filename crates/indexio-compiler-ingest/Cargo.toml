@@ -1,0 +1,28 @@
+[package]
+name = "indexio-compiler-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Import planning from SCIP/LSIF compiler indexes into indexio documents with compiler keys"
+
+[dependencies]
+indexio-scip = { workspace = true }
+indexio-types = { workspace = true }
+indexio-core = { workspace = true }
+indexio-index = { workspace = true }
+indexio-ingest = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+bincode = { workspace = true }
+zstd = { workspace = true }
+blake3 = { workspace = true }
+
+[dev-dependencies]
+scip = { workspace = true }
+protobuf = { workspace = true }
+base64 = { workspace = true }
+serde_json = { workspace = true }
+indexio-query = { workspace = true }

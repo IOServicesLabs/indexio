@@ -5,14 +5,19 @@ members = [
     "crates/indexio-core",
     "crates/indexio-index",
     "crates/indexio-symbols",
+    "crates/indexio-scip",
+    "crates/indexio-compiler-ingest",
     "crates/indexio-ingest",
     "crates/indexio-query",
     "crates/indexio",
     "crates/indexio-embed",
+    "crates/indexio-agent",
+    "crates/indexio-graph-retrieval",
+    "crates/indexio-service-graph",
 ]
 
 [workspace.package]
-version = "0.1.15"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/IOServicesLabs/indexio"
@@ -45,13 +50,21 @@ tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "decompression-gzip"] }
 ulid = { version = "1", features = ["serde"] }
 base64 = "0.22"
+fs2 = "0.4"
+scip = "0.10.0"
+protobuf = "=3.7.2"
 indexio-types = { path = "crates/indexio-types" }
 indexio-core = { path = "crates/indexio-core" }
 indexio-index = { path = "crates/indexio-index" }
 indexio-symbols = { path = "crates/indexio-symbols" }
+indexio-scip = { path = "crates/indexio-scip" }
+indexio-compiler-ingest = { path = "crates/indexio-compiler-ingest" }
 indexio-ingest = { path = "crates/indexio-ingest" }
 indexio-query = { path = "crates/indexio-query" }
 indexio-embed = { path = "crates/indexio-embed" }
+indexio-agent = { path = "crates/indexio-agent" }
+indexio-graph-retrieval = { path = "crates/indexio-graph-retrieval" }
+indexio-service-graph = { path = "crates/indexio-service-graph" }
 
 [profile.release]
 lto = "thin"

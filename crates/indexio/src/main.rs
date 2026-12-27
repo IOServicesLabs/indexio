@@ -2,7 +2,9 @@
 //! (stdio JSON-RPC) for the indexio engine.
 
 #![allow(clippy::type_complexity)]
+#![recursion_limit = "256"]
 
+mod client_setup;
 mod impact_cli;
 mod mcp;
 mod hook;
@@ -29,7 +31,7 @@ static GLOBAL: dhat::Alloc = dhat::Alloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -140,6 +142,39 @@ enum Commands {
         #[arg(long)]
         worktree: bool,
     },
+    /// Import a SCIP protobuf or LSIF JSON compiler index into a registered repo.
+    ///
+    /// Writes one atomic delta shard (preserving service_json slots and verified
+    /// compact compiler keys), tombstones superseded old docs, and publishes
+    /// CompilerStore manifests without changing git HEAD/worktree or RepoState.
+    /// Exit codes: 0 = committed, 1 = aborted before shard, 2 = partial durability.
+    #[command(name = "import-compiler", visible_aliases = ["import-scip", "import-lsif"])]
+    ImportCompiler {
+        /// Registered repo name (as in <data-dir>/repos/<repo>.json).
+        #[arg(long)]
+        repo: String,
+        /// Path to a SCIP protobuf index (index.scip) or LSIF NDJSON dump file.
+        #[arg(long)]
+        file: PathBuf,
+        /// Input format: auto-detect from bytes (default), scip, or lsif.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "scip", "lsif"])]
+        format: String,
+        /// CompilerStore root (default <data-dir>/compiler-store).
+        #[arg(long)]
+        store_root: Option<PathBuf>,
+        /// Max milliseconds to wait for the per-repo RepoLock (default 5000).
+        #[arg(long, default_value_t = 5000)]
+        lock_wait_ms: u64,
+        /// Force shard rewrite even when live docs are already identical.
+        #[arg(long)]
+        force: bool,
+        /// Write raw bincode compiler slots instead of zstd-compressed slots.
+        #[arg(long)]
+        raw_compiler_slots: bool,
+        /// Print the import report and bounded diagnostics as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search the index.
     Search {
         /// Query string (literals, "phrases", /regex/, repo:/lang:/path:/case: filters).
@@ -236,16 +271,27 @@ enum Commands {
     Symbol { name: String },
     /// Find callers of a function/method.
     Calls { name: String },
-    /// Claude Code hooks. `hook bash` is a PreToolUse hook for the Bash tool:
-    /// it reads the hook JSON on stdin and answers plain shell reads/searches
-    /// (cat, sed -n, head, grep, rg, find) of files the index holds in place,
-    /// by rewriting them to `indexio tool`; the typed command still runs when
-    /// the index cannot answer. `hook install` writes indexio's hooks (Bash,
-    /// PowerShell, Read, PreCompact, SessionStart) into
-    /// `~/.claude/settings.json` with a path every shell accepts.
+    /// Coding-client hooks. Shell lookups become `indexio tool` calls with the
+    /// original command as fallback; native Read/Grep/Glob calls are redirected
+    /// only when a fresh indexed equivalent exists. `hook install --client all`
+    /// installs every adapter and `hook doctor --all` checks their configuration.
     Hook {
-        /// bash, powershell, read or session-start (act as that hook), or install.
+        /// bash, powershell, read, native, session-start, install, doctor, or a
+        /// client adapter: kimi, cursor, codex, antigravity, gemini, copilot,
+        /// devin, windsurf.
         which: String,
+        /// install/doctor: client (default claude), or `all`.
+        #[arg(long)]
+        client: Option<String>,
+        /// install/doctor: override the client's configuration directory.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// install/doctor: operate on every supported client.
+        #[arg(long)]
+        all: bool,
+        /// doctor: print machine-readable diagnostics.
+        #[arg(long)]
+        json: bool,
         /// install: Claude config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude).
         #[arg(long)]
         claude_dir: Option<PathBuf>,
@@ -378,21 +424,32 @@ enum Commands {
         #[arg(long)]
         repo: Option<String>,
     },
-    /// Register indexio with an agent harness. `setup claude`
-    /// runs `claude mcp add` for this binary + data dir and prints the
-    /// guidance block to put in CLAUDE.md (or appends it with --claude-md).
+    /// Register indexio's MCP server and lookup hooks with a coding client.
+    /// Claude keeps its existing `claude mcp add` flow; other supported clients
+    /// use their native JSON/TOML configuration and hook adapter.
     Setup {
-        /// Harness: "claude" (Claude Code).
+        /// Harness: claude, kimi, cursor, codex, antigravity, gemini, copilot, devin.
         harness: String,
-        /// `claude mcp add` scope: user (all projects) or project (.mcp.json).
-        #[arg(long, default_value = "user")]
-        scope: String,
+        /// Configuration scope: user, project or local. Defaults to user except
+        /// Devin, whose documented hook setup defaults to project.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Non-Claude configuration root (for example .cursor, .codex or .agents).
+        #[arg(long, value_name = "DIR")]
+        config_dir: Option<PathBuf>,
         /// Append the guidance block to this CLAUDE.md (created if missing).
         #[arg(long, value_name = "PATH")]
         claude_md: Option<PathBuf>,
         /// Only print what would be done.
         #[arg(long)]
         print_only: bool,
+        /// Package and install Antigravity's native plugin instead of standalone
+        /// hook/MCP configuration. The bundle is validated before installation.
+        #[arg(long)]
+        plugin: bool,
+        /// Staging directory for the generated Antigravity plugin bundle.
+        #[arg(long, value_name = "DIR", requires = "plugin")]
+        plugin_dir: Option<PathBuf>,
         /// Also install the team worktree-sync hook: write the script into the
         /// Claude config dir and print the PreToolUse settings.json entry that
         /// sends the caller's uncommitted work to the indexio server before
@@ -543,6 +600,164 @@ fn install_team_sync_hook(print_only: bool) -> anyhow::Result<()> {
 /// `#[tokio::main]` gave every subcommand a worker thread per logical CPU
 /// (32 on the machine this was measured on), which the MCP server, the hooks
 /// and `tool` (all synchronous) kept parked for their whole life.
+fn install_hook_clients(
+    data_dir: &Path,
+    client: Option<&str>,
+    all: bool,
+    config_dir: Option<PathBuf>,
+    claude_dir: Option<PathBuf>,
+    print_only: bool,
+) -> anyhow::Result<()> {
+    let selected = client.unwrap_or("claude");
+    let all = all || selected == "all";
+    if all && config_dir.is_some() {
+        anyhow::bail!("--config-dir selects one client; omit it with --all");
+    }
+    let exe = std::env::current_exe().context("locating the indexio binary")?;
+    if all || selected == "claude" {
+        let root = match claude_dir.or_else(|| config_dir.clone()).or_else(sessions::default_claude_dir) {
+            Some(root) => root,
+            None => anyhow::bail!("Claude config directory not found; pass --claude-dir"),
+        };
+        hook::install(&root, &exe, print_only)?;
+    }
+    let cwd = std::env::current_dir()?;
+    let hook_data_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        cwd.join(data_dir)
+    };
+    for name in hook::clients::CLIENTS.iter().copied().filter(|name| all || *name == selected) {
+        let root = match config_dir.clone().or_else(|| hook::clients::default_root(name, &cwd)) {
+            Some(root) => root,
+            None => anyhow::bail!("{name} config directory not found; pass --config-dir"),
+        };
+        let path = hook::clients::install_with_data_dir(name, &root, &exe, &hook_data_dir, print_only)?;
+        println!("{name}: {}", path.display());
+    }
+    if !all && selected != "claude" && !hook::clients::CLIENTS.contains(&selected) {
+        anyhow::bail!("unknown hook client '{selected}' (expected claude, all, {})", hook::clients::CLIENTS.join(", "));
+    }
+    Ok(())
+}
+
+fn doctor_hook_clients(
+    data_dir: &Path,
+    client: Option<&str>,
+    all: bool,
+    config_dir: Option<PathBuf>,
+    claude_dir: Option<PathBuf>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let selected = client.unwrap_or("claude");
+    let all = all || selected == "all";
+    if all && config_dir.is_some() {
+        anyhow::bail!("--config-dir selects one client; omit it with --all");
+    }
+    let cwd = std::env::current_dir()?;
+    let exe = std::env::current_exe().context("locating the indexio binary")?;
+    let mut reports = Vec::new();
+    for name in std::iter::once("claude").chain(hook::clients::CLIENTS.iter().copied()).filter(|name| all || *name == selected) {
+        let root = if name == "claude" {
+            claude_dir.clone().or_else(|| config_dir.clone()).or_else(sessions::default_claude_dir)
+        } else {
+            config_dir.clone().or_else(|| hook::clients::default_root(name, &cwd))
+        };
+        let Some(root) = root else { continue };
+        reports.push(hook::clients::doctor(name, &root, &exe, data_dir));
+    }
+    if reports.is_empty() {
+        anyhow::bail!("unknown hook client '{selected}'");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        println!(
+            "{:<13} {:<7} {:<7} {:<7} {:<7} {:<7} {:<12} CONFIG",
+            "CLIENT", "READY", "VALID", "HOOK", "MCP", "PROJECT", "TRUST"
+        );
+        for report in reports {
+            let mcp = match report["mcp_registered"].as_bool() {
+                Some(value) => value.to_string(),
+                None => "external".to_string(),
+            };
+            println!(
+                "{:<13} {:<7} {:<7} {:<7} {:<7} {:<7} {:<12} {}",
+                report["client"].as_str().unwrap_or(""),
+                report["ready"].as_bool().unwrap_or(false),
+                report["config_valid"].as_bool().unwrap_or(false),
+                report["hook_command_present"].as_bool().unwrap_or(false),
+                mcp,
+                report["project_registered"].as_bool().unwrap_or(false),
+                report["trust_state"].as_str().unwrap_or("unknown"),
+                report["config"].as_str().unwrap_or("")
+            );
+        }
+        println!("Runtime loading is not verified; use --json for activation notes and missing requirements.");
+    }
+    Ok(())
+}
+
+fn setup_non_claude(
+    harness: &str,
+    scope: Option<&str>,
+    config_dir: Option<PathBuf>,
+    print_only: bool,
+    plugin: bool,
+    plugin_dir: Option<PathBuf>,
+    data_dir: &Path,
+) -> anyhow::Result<()> {
+    let exe = std::env::current_exe().context("locating the indexio binary")?;
+    let cwd = std::env::current_dir()?;
+    if plugin {
+        anyhow::ensure!(harness == "antigravity", "--plugin is supported only by setup antigravity");
+        anyhow::ensure!(scope.is_none() && config_dir.is_none(), "--plugin uses --plugin-dir, not --scope or --config-dir");
+        let dir = plugin_dir.unwrap_or_else(|| data_dir.join("plugins").join("antigravity"));
+        let report = client_setup::install_antigravity_plugin(&dir, &exe, data_dir, print_only, true)?;
+        println!("antigravity plugin: {}", report.plugin_dir.display());
+        println!("effective MCP server: {}", report.effective_server_name);
+        if print_only {
+            println!("print-only: plugin bundle was not written or installed");
+        } else {
+            let output = std::process::Command::new("agy")
+                .args(["plugin", "install"])
+                .arg(&dir)
+                .output()
+                .context("running `agy plugin install` (is Antigravity CLI `agy` on PATH?)")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "agy plugin install failed ({}):\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{}", String::from_utf8_lossy(&output.stdout));
+            println!("installed plugin; open a new Antigravity session");
+        }
+        for note in report.notes {
+            println!("note: {note}");
+        }
+        return Ok(());
+    }
+    anyhow::ensure!(plugin_dir.is_none(), "--plugin-dir requires --plugin");
+    let report = client_setup::setup_client(
+        harness,
+        &cwd,
+        config_dir.as_deref(),
+        data_dir,
+        &exe,
+        scope.unwrap_or(""),
+        print_only,
+    )?;
+    println!("{} setup ({} scope)", report.client, report.scope);
+    println!("MCP: {}", report.mcp_config_path.display());
+    println!("hook: {}", report.hook_config_path.display());
+    for note in report.notes {
+        println!("note: {note}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::builder()
@@ -562,6 +777,9 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            if let Some(iec) = e.downcast_ref::<ImportCliExit>() {
+                return ExitCode::from(iec.0);
+            }
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
@@ -609,6 +827,443 @@ fn configure_threads(cmd: &Commands) {
     indexio_types::threads::set_worker_threads(n);
     if let Err(e) = rayon::ThreadPoolBuilder::new().num_threads(n).build_global() {
         tracing::warn!(error = %e, threads = n, "could not size the global thread pool");
+    }
+}
+
+/// Custom exit code for `import-compiler` when a report was already emitted.
+#[derive(Debug)]
+struct ImportCliExit(u8);
+
+impl std::fmt::Display for ImportCliExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "import-compiler exited with code {}", self.0)
+    }
+}
+
+impl std::error::Error for ImportCliExit {}
+
+const MAX_IMPORT_CLI_DIAGNOSTICS: usize = 50;
+const MAX_IMPORT_DIAGNOSTIC_MESSAGE_CHARS: usize = 300;
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct ImportCliOutput {
+    ok: bool,
+    fully_committed: bool,
+    exit_code: u8,
+    durability: String,
+    repo: String,
+    input_file: String,
+    input_format: Option<String>,
+    planner_generation: Option<u64>,
+    docs_planned: u64,
+    docs_written: u64,
+    docs_unchanged: u64,
+    tombstones_written: u64,
+    store_entries_upserted: u64,
+    store_payloads_written: u64,
+    store_payloads_reused: u64,
+    unrelated_live_docs_untouched: u64,
+    shard_path: Option<String>,
+    store_root: Option<String>,
+    shard_committed: bool,
+    tombstones_committed: bool,
+    store_published: bool,
+    error_kind: Option<String>,
+    error: Option<String>,
+    retry_hint: Option<String>,
+    diagnostics_total: usize,
+    diagnostics: Vec<indexio_scip::diagnostic::Diagnostic>,
+}
+
+fn import_durability_name(d: indexio_compiler_ingest::ImportDurability) -> &'static str {
+    match d {
+        indexio_compiler_ingest::ImportDurability::Committed => "committed",
+        indexio_compiler_ingest::ImportDurability::AbortedBeforeShard => "aborted_before_shard",
+        indexio_compiler_ingest::ImportDurability::ShardCommittedTombstonesIncomplete => {
+            "shard_committed_tombstones_incomplete"
+        }
+        indexio_compiler_ingest::ImportDurability::ShardCommittedStoreNotPublished => {
+            "shard_committed_store_not_published"
+        }
+    }
+}
+
+fn import_error_kind_name(k: indexio_compiler_ingest::ImportErrorKind) -> &'static str {
+    use indexio_compiler_ingest::ImportErrorKind as K;
+    match k {
+        K::LockTimeout => "lock_timeout",
+        K::RepoNotRegistered => "repo_not_registered",
+        K::InvalidRepoName => "invalid_repo_name",
+        K::InvalidPlan => "invalid_plan",
+        K::ShardWriteFailed => "shard_write_failed",
+        K::TombstoneFailed => "tombstone_failed",
+        K::StorePublishFailed => "store_publish_failed",
+        K::IoFailed => "io_failed",
+    }
+}
+
+fn bound_cli_diagnostics(mut diags: Vec<indexio_scip::diagnostic::Diagnostic>) -> (usize, Vec<indexio_scip::diagnostic::Diagnostic>) {
+    let total = diags.len();
+    diags.truncate(MAX_IMPORT_CLI_DIAGNOSTICS);
+    for d in diags.iter_mut() {
+        if d.message.chars().count() > MAX_IMPORT_DIAGNOSTIC_MESSAGE_CHARS {
+            let truncated: String = d.message.chars().take(MAX_IMPORT_DIAGNOSTIC_MESSAGE_CHARS).collect();
+            d.message = format!("{truncated}…");
+        }
+        if let Some(rec) = d.record.as_mut() {
+            if rec.chars().count() > MAX_IMPORT_DIAGNOSTIC_MESSAGE_CHARS {
+                *rec = rec.chars().take(MAX_IMPORT_DIAGNOSTIC_MESSAGE_CHARS).collect();
+            }
+        }
+    }
+    (total, diags)
+}
+
+fn import_cli_retry_hint(
+    data_dir: &Path,
+    repo: &str,
+    file: &Path,
+    format: &str,
+    store_root: Option<&Path>,
+    force: bool,
+    raw_compiler_slots: bool,
+) -> String {
+    let mut s = format!(
+        "re-run the same import to converge store state (partial durability; no data rolled back): {} --data-dir {} import-compiler --repo {} --file {} --format {}",
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "indexio".to_string()),
+        data_dir.display(),
+        repo,
+        file.display(),
+        format
+    );
+    if let Some(sr) = store_root {
+        s.push_str(&format!(" --store-root {}", sr.display()));
+    }
+    if force {
+        s.push_str(" --force");
+    }
+    if raw_compiler_slots {
+        s.push_str(" --raw-compiler-slots");
+    }
+    s
+}
+
+fn emit_import_cli_output(
+    out: &mut dyn std::io::Write,
+    err_out: &mut dyn std::io::Write,
+    json: bool,
+    o: &ImportCliOutput,
+) -> u8 {
+    if json {
+        match serde_json::to_string_pretty(o) {
+            Ok(s) => {
+                let _ = writeln!(out, "{s}");
+            }
+            Err(e) => {
+                let _ = writeln!(err_out, "import-compiler: failed to serialize report: {e}");
+            }
+        }
+    } else {
+        let _ = writeln!(out, "durability: {}", o.durability);
+        let _ = writeln!(out, "fully_committed: {}", o.fully_committed);
+        let _ = writeln!(out, "docs_planned: {}", o.docs_planned);
+        let _ = writeln!(out, "docs_written: {}", o.docs_written);
+        let _ = writeln!(out, "docs_unchanged: {}", o.docs_unchanged);
+        let _ = writeln!(out, "tombstones_written: {}", o.tombstones_written);
+        let _ = writeln!(out, "store_entries_upserted: {}", o.store_entries_upserted);
+        let _ = writeln!(out, "store_payloads_written: {}", o.store_payloads_written);
+        let _ = writeln!(out, "store_payloads_reused: {}", o.store_payloads_reused);
+        let _ = writeln!(out, "unrelated_live_docs_untouched: {}", o.unrelated_live_docs_untouched);
+        let _ = writeln!(
+            out,
+            "shard_path: {}",
+            o.shard_path.as_deref().unwrap_or("-")
+        );
+        let _ = writeln!(
+            out,
+            "store_root: {}",
+            o.store_root.as_deref().unwrap_or("-")
+        );
+        let _ = writeln!(
+            out,
+            "diagnostics: showing {} of {}",
+            o.diagnostics.len(),
+            o.diagnostics_total
+        );
+        for d in &o.diagnostics {
+            let sev = match d.severity {
+                indexio_scip::diagnostic::DiagnosticSeverity::Error => "error",
+                indexio_scip::diagnostic::DiagnosticSeverity::Warning => "warning",
+                indexio_scip::diagnostic::DiagnosticSeverity::Info => "info",
+            };
+            let _ = writeln!(out, "diagnostic: [{sev}] {}: {}", d.code, d.message);
+        }
+        if let Some(kind) = &o.error_kind {
+            let _ = writeln!(out, "error_kind: {kind}");
+        }
+        if let Some(e) = &o.error {
+            let _ = writeln!(out, "error: {e}");
+        }
+        if let Some(h) = &o.retry_hint {
+            let _ = writeln!(out, "retry_hint: {h}");
+        }
+    }
+
+    if o.exit_code != 0 {
+        let _ = writeln!(
+            err_out,
+            "import-compiler: {} (durability: {}, exit code {})",
+            o.error.as_deref().unwrap_or("import failed"),
+            o.durability,
+            o.exit_code
+        );
+        if let Some(h) = &o.retry_hint {
+            let _ = writeln!(err_out, "{h}");
+        }
+    }
+    o.exit_code
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_import_compiler_io(
+    data_dir: &Path,
+    repo: &str,
+    file: &Path,
+    format: &str,
+    store_root: Option<&Path>,
+    lock_wait_ms: u64,
+    force: bool,
+    raw_compiler_slots: bool,
+    json: bool,
+    out: &mut dyn std::io::Write,
+    err_out: &mut dyn std::io::Write,
+) -> u8 {
+    let default_store_str = store_root
+        .map(|p| p.display().to_string())
+        .or_else(|| Some(data_dir.join("compiler-store").display().to_string()));
+    let base_out = ImportCliOutput {
+        repo: repo.to_string(),
+        input_file: file.display().to_string(),
+        store_root: default_store_str,
+        ..Default::default()
+    };
+
+    let reader_opts = indexio_scip::ReadOptions {
+        retain_source_text: true,
+        ..Default::default()
+    };
+
+    let fail_output = |kind: &str, msg: String, diags: Vec<indexio_scip::diagnostic::Diagnostic>| {
+        let (total, dslice) = bound_cli_diagnostics(diags);
+        ImportCliOutput {
+            ok: false,
+            fully_committed: false,
+            exit_code: 1,
+            durability: "aborted_before_shard".to_string(),
+            error_kind: Some(kind.to_string()),
+            error: Some(msg),
+            diagnostics_total: total,
+            diagnostics: dslice,
+            ..base_out.clone()
+        }
+    };
+
+    let file_handle = match std::fs::File::open(file) {
+        Ok(f) => f,
+        Err(e) => {
+            let o = fail_output("input_open_failed", format!("opening {}: {e}", file.display()), Vec::new());
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+    };
+    if let Ok(meta) = file_handle.metadata() {
+        if meta.len() > reader_opts.limits.max_input_bytes {
+            let o = fail_output(
+                "input_too_large",
+                format!(
+                    "input file {} bytes exceeds max_input_bytes {}",
+                    meta.len(),
+                    reader_opts.limits.max_input_bytes
+                ),
+                Vec::new(),
+            );
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+    }
+    let buf_reader = std::io::BufReader::new(file_handle);
+    let loaded = match format {
+        "scip" => indexio_scip::read_scip_reader(buf_reader, &reader_opts),
+        "lsif" => indexio_scip::read_lsif_reader(buf_reader, &reader_opts),
+        "auto" => indexio_scip::read_auto_reader(buf_reader, &reader_opts),
+        other => {
+            let o = fail_output("invalid_format", format!("unsupported format {other:?}"), Vec::new());
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+    };
+
+    let loaded = match loaded {
+        Ok(l) => l,
+        Err(e) => {
+            let o = fail_output("load_error", format!("reading compiler index failed: {e}"), Vec::new());
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+    };
+
+    let indexio_scip::LoadOutput {
+        index: normalized_index,
+        diagnostics: mut diags,
+    } = loaded;
+    let input_format_str = match normalized_index.metadata.format {
+        Some(indexio_scip::IndexFormat::Scip) => "scip".to_string(),
+        Some(indexio_scip::IndexFormat::Lsif) => "lsif".to_string(),
+        None => format.to_string(),
+    };
+    let mut base_with_format = base_out.clone();
+    base_with_format.input_format = Some(input_format_str);
+
+    // Plan against registered repo root with DropUnverified and exact compact keys.
+    let state = match indexio_ingest::repo_state(data_dir, repo) {
+        Ok(s) if s.name == repo => s,
+        Ok(_) => {
+            let o = fail_output_with("repo_not_registered", format!("repo state name mismatch for '{repo}'"), diags, &base_with_format);
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let o = fail_output_with("repo_not_registered", format!("repo '{repo}' is not registered"), diags, &base_with_format);
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+        Err(e) => {
+            let o = fail_output_with("io_failed", format!("reading RepoState for '{repo}': {e}"), diags, &base_with_format);
+            return emit_import_cli_output(out, err_out, json, &o);
+        }
+    };
+
+    let plan_opts = indexio_compiler_ingest::PlanOptions {
+        repo_id: 0,
+        repo_root: Some(state.path.clone()),
+        stale_position_policy: indexio_compiler_ingest::StalePositionPolicy::DropUnverified,
+        compact_keys: indexio_compiler_ingest::CompactKeyPolicy::default(),
+        ..Default::default()
+    };
+    let source_provider = indexio_compiler_ingest::FsSourceProvider::new(&state.path, plan_opts.max_source_bytes);
+    let plan = indexio_compiler_ingest::plan_index(&normalized_index, &source_provider, plan_opts);
+
+    let import_opts = indexio_compiler_ingest::RepoImportOptions {
+        lock_wait: std::time::Duration::from_millis(lock_wait_ms),
+        store_root: store_root.map(Path::to_path_buf),
+        include_compiler_doc: true,
+        compress_compiler: !raw_compiler_slots,
+        skip_identical_live_docs: !force,
+        fault_point: None,
+        ..Default::default()
+    };
+
+    let res = indexio_compiler_ingest::import_plan_to_repo(data_dir, repo, &plan, &import_opts);
+    match res {
+        Ok(rep) => {
+            diags.extend(rep.diagnostics.iter().cloned());
+            let (total, dslice) = bound_cli_diagnostics(diags);
+            let o = ImportCliOutput {
+                ok: true,
+                fully_committed: rep.is_fully_committed(),
+                exit_code: 0,
+                durability: import_durability_name(rep.durability).to_string(),
+                repo: rep.repo.clone(),
+                input_file: file.display().to_string(),
+                input_format: base_with_format.input_format.clone(),
+                planner_generation: Some(rep.planner_generation),
+                docs_planned: rep.docs_planned,
+                docs_written: rep.docs_written,
+                docs_unchanged: rep.docs_unchanged,
+                tombstones_written: rep.tombstones_written,
+                store_entries_upserted: rep.store_entries_upserted,
+                store_payloads_written: rep.store_payloads_written,
+                store_payloads_reused: rep.store_payloads_reused,
+                unrelated_live_docs_untouched: rep.unrelated_live_docs_untouched,
+                shard_path: rep.shard_path.as_ref().map(|p| p.display().to_string()),
+                store_root: Some(rep.store_root.display().to_string()),
+                shard_committed: rep.shard_committed,
+                tombstones_committed: rep.tombstones_committed,
+                store_published: rep.store_published,
+                diagnostics_total: total,
+                diagnostics: dslice,
+                ..ImportCliOutput::default()
+            };
+            emit_import_cli_output(out, err_out, json, &o)
+        }
+        Err(ie) => {
+            diags.extend(ie.report.diagnostics.iter().cloned());
+            let (total, dslice) = bound_cli_diagnostics(diags);
+            let code: u8 = match ie.report.durability {
+                indexio_compiler_ingest::ImportDurability::Committed => 0,
+                indexio_compiler_ingest::ImportDurability::AbortedBeforeShard => 1,
+                _ => 2,
+            };
+            let retry_hint = if code == 2 {
+                Some(import_cli_retry_hint(
+                    data_dir,
+                    repo,
+                    file,
+                    format,
+                    store_root,
+                    force,
+                    raw_compiler_slots,
+                ))
+            } else {
+                None
+            };
+            let o = ImportCliOutput {
+                ok: code == 0,
+                fully_committed: ie.report.is_fully_committed(),
+                exit_code: code,
+                durability: import_durability_name(ie.report.durability).to_string(),
+                repo: ie.report.repo.clone(),
+                input_file: file.display().to_string(),
+                input_format: base_with_format.input_format.clone(),
+                planner_generation: Some(ie.report.planner_generation),
+                docs_planned: ie.report.docs_planned,
+                docs_written: ie.report.docs_written,
+                docs_unchanged: ie.report.docs_unchanged,
+                tombstones_written: ie.report.tombstones_written,
+                store_entries_upserted: ie.report.store_entries_upserted,
+                store_payloads_written: ie.report.store_payloads_written,
+                store_payloads_reused: ie.report.store_payloads_reused,
+                unrelated_live_docs_untouched: ie.report.unrelated_live_docs_untouched,
+                shard_path: ie.report.shard_path.as_ref().map(|p| p.display().to_string()),
+                store_root: Some(ie.report.store_root.display().to_string()),
+                shard_committed: ie.report.shard_committed,
+                tombstones_committed: ie.report.tombstones_committed,
+                store_published: ie.report.store_published,
+                error_kind: Some(import_error_kind_name(ie.kind).to_string()),
+                error: Some(ie.message.clone()),
+                retry_hint,
+                diagnostics_total: total,
+                diagnostics: dslice,
+            };
+            emit_import_cli_output(out, err_out, json, &o)
+        }
+    }
+}
+
+fn fail_output_with(
+    kind: &str,
+    msg: String,
+    diags: Vec<indexio_scip::diagnostic::Diagnostic>,
+    base: &ImportCliOutput,
+) -> ImportCliOutput {
+    let (total, dslice) = bound_cli_diagnostics(diags);
+    ImportCliOutput {
+        ok: false,
+        fully_committed: false,
+        exit_code: 1,
+        durability: "aborted_before_shard".to_string(),
+        error_kind: Some(kind.to_string()),
+        error: Some(msg),
+        diagnostics_total: total,
+        diagnostics: dslice,
+        ..base.clone()
     }
 }
 
@@ -759,6 +1414,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     indexio_ingest::reindex_repo(&name, &data_dir, &cas)?
                 };
                 print_report(&report);
+            }
+        }
+        Commands::ImportCompiler {
+            repo,
+            file,
+            format,
+            store_root,
+            lock_wait_ms,
+            force,
+            raw_compiler_slots,
+            json,
+        } => {
+            let code = run_import_compiler_io(
+                &data_dir,
+                &repo,
+                &file,
+                &format,
+                store_root.as_deref(),
+                lock_wait_ms,
+                force,
+                raw_compiler_slots,
+                json,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            );
+            if code != 0 {
+                return Err(anyhow::Error::new(ImportCliExit(code)));
             }
         }
         Commands::Search {
@@ -1003,14 +1685,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(code);
             }
         }
-        Commands::Hook { which, claude_dir, print_only, repo, path, then } => match which.as_str() {
+        Commands::Hook { which, client, config_dir, all, json, claude_dir, print_only, repo, path, then } => match which.as_str() {
             "freshen" => {
                 if let Some(repo) = repo {
                     hook::run_freshen(&data_dir, &repo, path.as_deref());
                 }
             }
             "bash" => {
-                // never fail the tool call: any error means "allow"
                 if let Err(e) = hook::run_bash_hook(&data_dir, then.as_deref()) {
                     tracing::debug!(error = %e, "hook bash: allowing");
                 }
@@ -1020,28 +1701,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     tracing::debug!(error = %e, "hook read: allowing");
                 }
             }
+            "native" => {
+                if let Err(e) = hook::run_native_hook(&data_dir) {
+                    tracing::debug!(error = %e, "hook native: allowing");
+                }
+            }
             "powershell" => {
                 if let Err(e) = hook::run_powershell_hook(&data_dir) {
                     tracing::debug!(error = %e, "hook powershell: allowing");
                 }
             }
             "session-start" => {
-                // never fail the session start: any error means "no context"
                 if let Some(claude) = claude_dir.clone().or_else(sessions::default_claude_dir) {
                     if let Err(e) = hook::run_session_start_hook(&claude, &data_dir) {
                         tracing::debug!(error = %e, "hook session-start: no context");
                     }
                 }
             }
-            "install" => {
-                let claude = match claude_dir.or_else(sessions::default_claude_dir) {
-                    Some(d) => d,
-                    None => anyhow::bail!("cannot locate the Claude config dir; pass --claude-dir"),
-                };
+            "install" => install_hook_clients(&data_dir, client.as_deref(), all, config_dir, claude_dir, print_only)?,
+            "doctor" => doctor_hook_clients(&data_dir, client.as_deref(), all, config_dir, claude_dir, json)?,
+            name if hook::clients::CLIENTS.contains(&name) => {
                 let exe = std::env::current_exe().context("locating the indexio binary")?;
-                hook::install(&claude, &exe, print_only)?;
+                // Every adapter fails open; stdout is reserved for its wire JSON.
+                if let Err(e) = hook::clients::run(name, &data_dir, &exe) {
+                    tracing::debug!(error = %e, client = name, "hook: allowing");
+                }
             }
-            other => anyhow::bail!("unknown hook '{other}' (expected: bash, powershell, read, session-start or install)"),
+            other => anyhow::bail!("unknown hook '{other}' (expected bash, powershell, read, native, session-start, install, doctor, or a client adapter)"),
         },
         Commands::Run { cwd, command } => {
             let cwd = match cwd {
@@ -1199,14 +1885,31 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Setup {
             harness,
             scope,
+            config_dir,
             claude_md,
             print_only,
+            plugin,
+            plugin_dir,
             team_sync,
         } => {
             if harness != "claude" {
-                anyhow::bail!("unknown harness '{harness}' (supported: claude)");
+                anyhow::ensure!(claude_md.is_none(), "--claude-md requires setup claude");
+                anyhow::ensure!(!team_sync, "--team-sync requires setup claude");
+                setup_non_claude(
+                    &harness,
+                    scope.as_deref(),
+                    config_dir,
+                    print_only,
+                    plugin,
+                    plugin_dir,
+                    &data_dir,
+                )?;
+                return Ok(());
             }
-            if !matches!(scope.as_str(), "user" | "project" | "local") {
+            anyhow::ensure!(config_dir.is_none(), "--config-dir requires a non-Claude setup client");
+            anyhow::ensure!(!plugin && plugin_dir.is_none(), "--plugin requires setup antigravity");
+            let scope = scope.as_deref().unwrap_or("user");
+            if !matches!(scope, "user" | "project" | "local") {
                 anyhow::bail!("--scope must be user, project or local");
             }
             let exe = std::env::current_exe().context("locating the indexio binary")?;
@@ -1526,27 +2229,117 @@ fn run_mcp_stdio(server: mcp::McpServer) -> anyhow::Result<()> {
 }
 
 fn serve_mcp_stdio(server: &mcp::McpServer) -> anyhow::Result<()> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     #[cfg(feature = "memstat")]
-    let memstat_on = memstat::enabled();
-    #[cfg(feature = "memstat")]
-    if memstat_on {
+    if memstat::enabled() {
         memstat::report("ready");
     }
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if let Some(resp) = server.handle(&line) {
-            writeln!(out, "{resp}")?;
-            out.flush()?;
+    serve_mcp_stdio_io(
+        server,
+        std::io::stdin().lock(),
+        std::io::BufWriter::new(std::io::stdout()),
+    )
+    .map(|_| ())
+}
+
+/// Pipelined MCP stdio serving over generic input/output: a fixed pool of
+/// `server.max_readers()` worker threads handles lines from `input` via
+/// `McpServer::handle` (which gates concurrent reads vs exclusive refreshes).
+/// One writer thread writes complete response lines (each flushed at once),
+/// so lines never interleave and a batch's JSON array stays one line. Clients
+/// match out-of-order responses by JSON-RPC id; notifications produce none.
+///
+/// Both channels are bounded so a client pipelining ahead of the server or
+/// slow stdout backpressures the reader instead of growing memory (or
+/// threads) without bound. On input EOF the job sender is dropped, workers
+/// drain queued jobs, and the writer flushes every response before joining.
+fn serve_mcp_stdio_io<R, W>(server: &mcp::McpServer, input: R, out: W) -> anyhow::Result<W>
+where
+    R: std::io::BufRead,
+    W: std::io::Write + Send,
+{
+    let workers = server.max_readers().max(1);
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<String>(workers * 4);
+    let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel::<String>(workers);
+    let job_rx = std::sync::Mutex::new(job_rx);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|scope| -> anyhow::Result<W> {
+        let mut worker_handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let job_rx = &job_rx;
+            let resp_tx = resp_tx.clone();
+            let stop = &stop;
+            worker_handles.push(scope.spawn(move || loop {
+                let line = {
+                    let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.recv()
+                };
+                let Ok(line) = line else { break };
+                #[cfg(feature = "memstat")]
+                if memstat::enabled() {
+                    memstat::report("call");
+                }
+                if let Some(resp) = server.handle(&line) {
+                    if resp_tx.send(resp).is_err() {
+                        stop.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                }
+            }));
         }
-        #[cfg(feature = "memstat")]
-        if memstat_on {
-            memstat::report("call");
+        drop(resp_tx);
+
+        let writer = {
+            let stop = &stop;
+            scope.spawn(move || -> std::io::Result<W> {
+                let mut out = out;
+                for resp in resp_rx {
+                    if let Err(e) = writeln!(out, "{resp}").and_then(|()| out.flush()) {
+                        stop.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(e);
+                    }
+                }
+                Ok(out)
+            })
+        };
+
+        let mut read_err: Option<anyhow::Error> = None;
+        'read: for line in input.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    read_err = Some(e.into());
+                    break;
+                }
+            };
+            let mut pending = line;
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break 'read;
+                }
+                match job_tx.try_send(pending) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TrySendError::Full(p)) => {
+                        pending = p;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'read,
+                }
+            }
         }
-    }
-    Ok(())
+        drop(job_tx);
+
+        for h in worker_handles {
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        let out = writer.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        if let Some(e) = read_err {
+            return Err(e);
+        }
+        Ok(out?)
+    })
 }
 
 /// Expand a leading "~/" to $HOME.
@@ -1797,6 +2590,345 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    mod import_compiler_cli {
+        use super::*;
+        use indexio_compiler_ingest::CompilerStore;
+        use protobuf::{Message as _, MessageField};
+        use scip::types::{
+            symbol_information, Document, Metadata, Occurrence, PositionEncoding,
+            SymbolInformation, ToolInfo,
+        };
+
+        const ALPHA_KEY: &str = "rust-analyzer cargo cliapp 1.0.0 cli/cli_alpha().";
+        const BETA_KEY: &str = "rust-analyzer cargo cliapp 1.0.0 cli/cli_beta().";
+        const EMBED_KEY: &str = "rust-analyzer cargo cliapp 1.0.0 emb/embedded_fallback_fn().";
+        const EMBED_TEXT: &str = "pub fn embedded_fallback_fn() {}\n";
+        const LIB_TEXT: &str = "pub fn cli_alpha() { cli_beta(); }\n";
+        const OTHER_TEXT: &str = "pub fn cli_beta() {}\n";
+        const LSIF_KEY: &str = "lsif:rust:cli_lsif_symbol";
+
+        fn span_of(text: &str, needle: &str) -> Vec<i32> {
+            let off = text.find(needle).unwrap();
+            let line = text[..off].matches('\n').count() as i32;
+            let ls = text[..off].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let sc = (off - ls) as i32;
+            vec![line, sc, sc + needle.len() as i32]
+        }
+
+        fn si(key: &str, name: &str, kind: symbol_information::Kind) -> SymbolInformation {
+            SymbolInformation {
+                symbol: key.to_string(),
+                display_name: name.to_string(),
+                kind: kind.into(),
+                ..Default::default()
+            }
+        }
+
+        fn write_scip_fixture(path: &Path) {
+            let mut def_a = Occurrence {
+                symbol: ALPHA_KEY.to_string(),
+                range: span_of(LIB_TEXT, "cli_alpha"),
+                symbol_roles: 1,
+                ..Default::default()
+            };
+            def_a.enclosing_range = vec![0, 0, 0, LIB_TEXT.len() as i32 - 1];
+            let doc_a = Document {
+                relative_path: "src/lib.rs".to_string(),
+                language: "rust".to_string(),
+                position_encoding: PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into(),
+                symbols: vec![si(ALPHA_KEY, "cli_alpha", symbol_information::Kind::Function)],
+                occurrences: vec![
+                    def_a,
+                    Occurrence {
+                        symbol: BETA_KEY.to_string(),
+                        range: span_of(LIB_TEXT, "cli_beta"),
+                        symbol_roles: 8,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut def_b = Occurrence {
+                symbol: BETA_KEY.to_string(),
+                range: span_of(OTHER_TEXT, "cli_beta"),
+                symbol_roles: 1,
+                ..Default::default()
+            };
+            def_b.enclosing_range = vec![0, 0, 0, OTHER_TEXT.len() as i32 - 1];
+            let doc_b = Document {
+                relative_path: "src/other.rs".to_string(),
+                language: "rust".to_string(),
+                position_encoding: PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into(),
+                symbols: vec![si(BETA_KEY, "cli_beta", symbol_information::Kind::Function)],
+                occurrences: vec![def_b],
+                ..Default::default()
+            };
+            // Not present on repo disk: planner must use retained embedded text.
+            let doc_embed = Document {
+                relative_path: "src/embedded_only.rs".to_string(),
+                language: "rust".to_string(),
+                text: EMBED_TEXT.to_string(),
+                position_encoding: PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into(),
+                symbols: vec![si(EMBED_KEY, "embedded_fallback_fn", symbol_information::Kind::Function)],
+                occurrences: vec![Occurrence {
+                    symbol: EMBED_KEY.to_string(),
+                    range: span_of(EMBED_TEXT, "embedded_fallback_fn"),
+                    symbol_roles: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let idx = scip::types::Index {
+                metadata: MessageField::some(Metadata {
+                    project_root: "file:///repo".to_string(),
+                    tool_info: MessageField::some(ToolInfo {
+                        name: "cli-test-scip".to_string(),
+                        version: "1.0".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                documents: vec![doc_a, doc_b, doc_embed],
+                ..Default::default()
+            };
+            std::fs::write(path, idx.write_to_bytes().unwrap()).unwrap();
+        }
+
+        fn write_lsif_fixture(path: &Path) {
+            let lines = vec![
+                serde_json::json!({"id": "m", "type": "vertex", "label": "metaData", "version": "0.6.0", "positionEncoding": "utf-8", "projectRoot": "file:///lsifroot"}).to_string(),
+                serde_json::json!({"id": "d", "type": "vertex", "label": "document", "uri": "file:///lsifroot/src/lib.rs", "languageId": "rust"}).to_string(),
+                serde_json::json!({"id": "r", "type": "vertex", "label": "range", "start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 16}, "tag": {"type": "definition", "text": "cli_alpha", "kind": 12}}).to_string(),
+                serde_json::json!({"id": "mk", "type": "vertex", "label": "moniker", "scheme": "rust", "identifier": "cli_lsif_symbol", "unique": "scheme", "kind": "export"}).to_string(),
+                serde_json::json!({"id": "e1", "type": "edge", "label": "contains", "outV": "d", "inVs": ["r"]}).to_string(),
+                serde_json::json!({"id": "e2", "type": "edge", "label": "moniker", "outV": "r", "inV": "mk"}).to_string(),
+            ];
+            std::fs::write(path, format!("{}\n", lines.join("\n"))).unwrap();
+        }
+
+        fn setup_registered_plain_repo(data_dir: &Path, repo: &str) -> PathBuf {
+            let work = data_dir.join("work");
+            std::fs::create_dir_all(work.join("src")).unwrap();
+            std::fs::write(work.join("src/lib.rs"), LIB_TEXT).unwrap();
+            std::fs::write(work.join("src/other.rs"), OTHER_TEXT).unwrap();
+            std::fs::create_dir_all(data_dir).unwrap();
+            let cas = indexio_ingest::Cas::open(&data_dir.join("cas")).unwrap();
+            indexio_ingest::index_repo(&work, repo, data_dir, &cas).unwrap();
+            work
+        }
+
+        fn run_cli(
+            data_dir: &Path,
+            repo: &str,
+            file: &Path,
+            format: &str,
+            store_root: Option<&Path>,
+            force: bool,
+            raw_slots: bool,
+            json: bool,
+        ) -> (u8, String, String) {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_import_compiler_io(
+                data_dir, repo, file, format, store_root, 2000, force, raw_slots, json,
+                &mut out, &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+
+        #[test]
+        fn aliases_and_flags_parse() {
+            for name in ["import-compiler", "import-scip", "import-lsif"] {
+                let cli = Cli::try_parse_from([
+                    "indexio", "--data-dir", "/tmp/d", name, "--repo", "r", "--file", "x.scip",
+                ]).unwrap();
+                match cli.command {
+                    Commands::ImportCompiler { format, lock_wait_ms, force, json, .. } => {
+                        assert_eq!(format, "auto");
+                        assert_eq!(lock_wait_ms, 5000);
+                        assert!(!force);
+                        assert!(!json);
+                    }
+                    _ => panic!("expected ImportCompiler for {name}"),
+                }
+            }
+            let cli = Cli::try_parse_from([
+                "indexio", "--data-dir", "/tmp/d", "import-scip", "--repo", "r", "--file", "x.lsif",
+                "--format", "lsif", "--store-root", "/tmp/s", "--lock-wait-ms", "123", "--force",
+                "--raw-compiler-slots", "--json",
+            ]).unwrap();
+            assert!(matches!(cli.command, Commands::ImportCompiler {
+                format, lock_wait_ms: 123, force: true, raw_compiler_slots: true, json: true, ..
+            } if format == "lsif"));
+            assert!(Cli::try_parse_from([
+                "indexio", "import-compiler", "--repo", "r", "--file", "f", "--format", "yaml"
+            ]).is_err(), "invalid format rejected by clap value_parser");
+        }
+
+        #[test]
+        fn scip_text_json_noop_force_and_embedded_text_fallback() {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let repo = "cli-scip-repo";
+            setup_registered_plain_repo(&data_dir, repo);
+            let scip_file = tmp.path().join("index.scip");
+            write_scip_fixture(&scip_file);
+
+            // Text success with auto format.
+            let (code, out, err) = run_cli(&data_dir, repo, &scip_file, "auto", None, false, false, false);
+            assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+            assert!(out.contains("durability: committed"), "{out}");
+            assert!(out.contains("fully_committed: true"));
+            assert!(out.contains("docs_written: 3"), "{out}");
+
+            // Embedded text fallback imported embedded-only source bytes.
+            let engine = Engine::open(&data_dir).unwrap();
+            assert_eq!(
+                engine.file_content(repo, "src/embedded_only.rs").unwrap(),
+                EMBED_TEXT.as_bytes(),
+                "embedded SCIP text used for fallback source bytes"
+            );
+            drop(engine);
+
+            // Force rewrite via JSON.
+            let (code, out, err) = run_cli(&data_dir, repo, &scip_file, "scip", None, true, false, true);
+            assert_eq!(code, 0, "{err}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["fully_committed"], true);
+            assert_eq!(v["docs_written"], 3);
+            assert_eq!(v["input_format"], "scip");
+
+            // Identical repeat without force is a shard no-op, still publishing store counts.
+            let (code, out, err) = run_cli(&data_dir, repo, &scip_file, "auto", None, false, false, true);
+            assert_eq!(code, 0, "{err}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["fully_committed"], true);
+            assert_eq!(v["docs_written"], 0);
+            assert_eq!(v["tombstones_written"], 0);
+            assert_eq!(v["docs_unchanged"], 3);
+            assert_eq!(v["store_entries_upserted"], 3);
+            assert_eq!(v["store_payloads_reused"], 3);
+            assert!(v["shard_path"].is_null());
+            assert!(v["diagnostics"].as_array().unwrap().len() <= 50);
+        }
+
+        #[test]
+        fn lsif_json_and_raw_compiler_slots_and_custom_store_root() {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let repo = "cli-lsif-repo";
+            setup_registered_plain_repo(&data_dir, repo);
+            let lsif_file = tmp.path().join("dump.lsif");
+            write_lsif_fixture(&lsif_file);
+            let custom_store = tmp.path().join("custom-store");
+
+            let (code, out, err) = run_cli(
+                &data_dir, repo, &lsif_file, "auto", Some(&custom_store), false, true, true,
+            );
+            assert_eq!(code, 0, "out={out}\nerr={err}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["fully_committed"], true);
+            assert_eq!(v["input_format"], "lsif");
+            assert_eq!(v["docs_written"], 1);
+
+            let ss = indexio_index::ShardSet::open_dir(&data_dir.join("shards")).unwrap();
+            assert!(!ss.compiler_symbol_postings(LSIF_KEY).is_empty());
+            assert!(CompilerStore::open(&custom_store).unwrap().lookup(repo, "src/lib.rs", indexio_types::BlobId::from_content(LIB_TEXT.as_bytes())).unwrap().is_some());
+        }
+
+        #[test]
+        fn unregistered_missing_file_malformed_and_partial_failure_reports() {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            let repo = "cli-fail-repo";
+            setup_registered_plain_repo(&data_dir, repo);
+            let scip_file = tmp.path().join("index.scip");
+            write_scip_fixture(&scip_file);
+
+            // Unregistered repo -> exit 1 JSON with error_kind and aborted durability.
+            let (code, out, err) = run_cli(&data_dir, "missing-repo", &scip_file, "auto", None, false, false, true);
+            assert_eq!(code, 1, "{err}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["fully_committed"], false);
+            assert_eq!(v["durability"], "aborted_before_shard");
+            assert_eq!(v["error_kind"], "repo_not_registered");
+            assert!(!err.is_empty());
+
+            // Missing file -> exit 1 aborted_before_shard.
+            let (code, out, _) = run_cli(&data_dir, repo, &tmp.path().join("missing.scip"), "auto", None, false, false, true);
+            assert_eq!(code, 1);
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["durability"], "aborted_before_shard");
+            assert_eq!(v["fully_committed"], false);
+
+            // Malformed LSIF (120 bad JSON lines) -> bounded diagnostics (50 shown of total), no panic.
+            let bad_lsif = tmp.path().join("bad.lsif");
+            let mut content = String::new();
+            for _ in 0..120 {
+                content.push_str("{not valid json line\n");
+            }
+            std::fs::write(&bad_lsif, content).unwrap();
+            let (code, out, _) = run_cli(&data_dir, repo, &bad_lsif, "lsif", None, false, false, true);
+            assert_eq!(code, 0, "malformed lines recover with diagnostics; out={out}");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["docs_written"], 0);
+            assert!(v["diagnostics_total"].as_u64().unwrap() >= 120, "{v}");
+            assert_eq!(v["diagnostics"].as_array().unwrap().len(), 50, "diagnostics output capped at 50");
+
+            // Partial durability via store_root where manifest path is a DIRECTORY -> store write fails after shard commits.
+            for json in [true, false] {
+                let custom_store = tmp.path().join(format!("bad-store-{json}"));
+                let store = CompilerStore::open(&custom_store).unwrap();
+                let mpath = store.manifest_path_for_repo(repo).unwrap();
+                drop(store);
+                std::fs::create_dir_all(&mpath).unwrap();
+
+                let (code, out, err) = run_cli(
+                    &data_dir, repo, &scip_file, "auto", Some(&custom_store), false, false, json,
+                );
+                assert_eq!(code, 2, "partial durability must exit 2: out={out} err={err}");
+                if json {
+                    let v: serde_json::Value = serde_json::from_str(&out).expect("clean JSON stdout on partial failure");
+                    assert_eq!(v["fully_committed"], false);
+                    assert_eq!(v["ok"], false);
+                    assert_eq!(v["exit_code"], 2);
+                    assert_eq!(v["durability"], "shard_committed_store_not_published");
+                    assert_eq!(v["shard_committed"], true);
+                    assert_eq!(v["tombstones_committed"], true);
+                    assert_eq!(v["store_published"], false);
+                    assert_eq!(v["docs_written"], 3);
+                    assert_eq!(v["error_kind"], "store_publish_failed");
+                    assert!(v["error"].as_str().unwrap().len() > 0);
+                    let hint = v["retry_hint"].as_str().unwrap();
+                    assert!(hint.contains("import-compiler") && hint.contains("--repo"));
+                    assert!(!err.is_empty());
+                } else {
+                    assert!(out.contains("durability: shard_committed_store_not_published"), "{out}");
+                    assert!(out.contains("fully_committed: false"));
+                    assert!(out.contains("retry_hint:"), "{out}");
+                    assert!(!err.is_empty());
+                }
+
+                // Shard committed durably: engine reopens and compiler keys resolve.
+                let engine = Engine::open(&data_dir).unwrap();
+                let r = engine.graph_resolve(&indexio_query::GraphSelector::by_compiler(ALPHA_KEY), None, 5);
+                assert!(r.resolved, "committed shard compiler keys resolvable via Engine after store failure");
+                drop(engine);
+
+                // Clean up directory blocker and retry via normal store_root -> full commit.
+                std::fs::remove_dir_all(&mpath).unwrap();
+                let (code, out, err) = run_cli(&data_dir, repo, &scip_file, "auto", Some(&custom_store), false, false, true);
+                assert_eq!(code, 0, "retry converges: {out} {err}");
+                let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(v["fully_committed"], true);
+            }
+        }
     }
 
     /// Only the MCP server caps its pools; an explicit count wins, `0` and
@@ -2374,9 +3506,9 @@ mod tests {
     fn parse_setup() {
         let cli = Cli::try_parse_from(["indexio", "setup", "claude", "--scope", "project", "--print-only"]).unwrap();
         match cli.command {
-            Commands::Setup { harness, scope, claude_md, print_only, team_sync } => {
+            Commands::Setup { harness, scope, claude_md, print_only, team_sync, .. } => {
                 assert_eq!(harness, "claude");
-                assert_eq!(scope, "project");
+                assert_eq!(scope.as_deref(), Some("project"));
                 assert!(claude_md.is_none() && print_only && !team_sync);
             }
             _ => panic!("expected setup"),
@@ -2386,6 +3518,28 @@ mod tests {
             Commands::Setup { team_sync, print_only, .. } => assert!(team_sync && print_only),
             _ => panic!("expected setup"),
         }
+        let cli = Cli::try_parse_from([
+            "indexio", "setup", "antigravity", "--plugin", "--plugin-dir", "bundle",
+            "--print-only",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Setup { harness, plugin, plugin_dir, print_only, scope, .. } => {
+                assert_eq!(harness, "antigravity");
+                assert!(plugin && print_only && scope.is_none());
+                assert_eq!(plugin_dir, Some(PathBuf::from("bundle")));
+            }
+            _ => panic!("expected setup"),
+        }
+        let cli = Cli::try_parse_from(["indexio", "setup", "devin", "--print-only"]).unwrap();
+        match cli.command {
+            Commands::Setup { harness, scope, .. } => {
+                assert_eq!(harness, "devin");
+                assert!(scope.is_none());
+            }
+            _ => panic!("expected setup"),
+        }
+        assert!(Cli::try_parse_from(["indexio", "setup", "cursor", "--plugin-dir", "x"]).is_err());
         assert!(Cli::try_parse_from(["indexio", "setup"]).is_err());
     }
 
@@ -2402,4 +3556,300 @@ mod tests {
         };
         assert_eq!(hit_location(&h), "r:src/a.rs:12:3");
     }
+
+    // ------------------------------------------------------------------
+    // Pipelined MCP stdio: bounded pool, id matching, EOF drain
+    // ------------------------------------------------------------------
+
+    fn mcp_stdio_fixture(
+        max_readers: usize,
+        probe: Option<std::sync::Arc<mcp::CallProbe>>,
+    ) -> (tempfile::TempDir, mcp::McpServer) {
+        use indexio_core::grams::{self, CommonGrams};
+        use indexio_index::ShardWriter;
+        use indexio_types::{BlobId, DocMeta, ExtractedArtifact, Lang};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shards = tmp.path().join("shards");
+        std::fs::create_dir_all(&shards).unwrap();
+        let mut w = ShardWriter::new(&shards).unwrap();
+        for (path, content) in [
+            ("src/foo.rs", "fn foo_bar_123(x: i32) -> i32 {\n    helper(x)\n}\n"),
+            ("src/baz.rs", "fn another_fn() -> i32 {\n    7\n}\n"),
+        ] {
+            let bytes = content.as_bytes();
+            let art = ExtractedArtifact {
+                ngrams: grams::extract(bytes, &CommonGrams::empty()),
+                lang: Lang::Rust,
+                raw_len: bytes.len() as u32,
+                ..Default::default()
+            };
+            let meta = DocMeta {
+                blob: BlobId::from_content(bytes),
+                repo_id: 0,
+                path: path.to_string(),
+                lang: Lang::Rust,
+                raw_len: bytes.len() as u32,
+            };
+            w.add_doc(&meta, bytes, &art).unwrap();
+        }
+        w.finish(&["alpha".to_string()]).unwrap();
+        let engine = Engine::open(tmp.path()).unwrap();
+        let mut s = mcp::McpServer::with_format(
+            engine,
+            Arc::new(HashEmbedder::new(512)),
+            Arc::new(NoopReranker),
+            mcp::OutputFormat::Json,
+        )
+        .with_max_readers(max_readers);
+        if let Some(p) = probe {
+            s = s.with_call_probe(p);
+        }
+        (tmp, s)
+    }
+
+    #[test]
+    fn mcp_stdio_pipelined_matches_ids_and_keeps_batches_and_notifications_valid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        struct State {
+            active_reads: usize,
+            active_writes: usize,
+            violations: usize,
+            id2_done: bool,
+            forced_out_of_order: bool,
+        }
+        let st = Arc::new((Mutex::new(State {
+            active_reads: 0,
+            active_writes: 0,
+            violations: 0,
+            id2_done: false,
+            forced_out_of_order: false,
+        }), Condvar::new()));
+        let finished_calls = Arc::new(AtomicUsize::new(0));
+
+        let probe: std::sync::Arc<mcp::CallProbe> = {
+            let st = Arc::clone(&st);
+            let finished = Arc::clone(&finished_calls);
+            std::sync::Arc::new(move |msg: &serde_json::Value, write: bool, run: &dyn Fn() -> Option<serde_json::Value>| {
+                let is_first = msg.get("id") == Some(&serde_json::json!(1));
+                let is_second = msg.get("id") == Some(&serde_json::json!(2));
+                {
+                    let mut s = st.0.lock().unwrap();
+                    if (write && (s.active_reads > 0 || s.active_writes > 0)) || (!write && s.active_writes > 0) {
+                        s.violations += 1;
+                    }
+                    if write {
+                        s.active_writes += 1;
+                    } else {
+                        s.active_reads += 1;
+                    }
+                    if is_first {
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        while !s.id2_done && std::time::Instant::now() < deadline {
+                            let (next, _) = st.1.wait_timeout(s, std::time::Duration::from_millis(10)).unwrap();
+                            s = next;
+                        }
+                        if s.id2_done {
+                            s.forced_out_of_order = true;
+                        }
+                    }
+                }
+                let out = run();
+                finished.fetch_add(1, Ordering::AcqRel);
+                {
+                    let mut s = st.0.lock().unwrap();
+                    if write {
+                        s.active_writes -= 1;
+                    } else {
+                        s.active_reads -= 1;
+                    }
+                    if is_second {
+                        s.id2_done = true;
+                    }
+                }
+                st.1.notify_all();
+                out
+            })
+        };
+
+        let (_tmp, server) = mcp_stdio_fixture(4, Some(probe));
+        let mut input = String::new();
+        let mut expected_ids: Vec<serde_json::Value> = Vec::new();
+        // id 1 waits for id 2 to finish inside the probe: only possible if
+        // both lines are in flight at once on the worker pool.
+        for id in [1, 2] {
+            input.push_str(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n"));
+            expected_ids.push(serde_json::json!(id));
+        }
+        input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n");
+        input.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"refresh_index\",\"arguments\":{}}}\n");
+
+        for id in 10..40 {
+            let line = if id % 3 == 0 {
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"code_search\",\"arguments\":{{\"query\":\"foo_bar_123\",\"mode\":\"lexical\"}}}}}}\n")
+            } else if id % 3 == 1 {
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"read_span\",\"arguments\":{{\"repo\":\"alpha\",\"path\":\"src/foo.rs\",\"start\":1,\"end\":2}}}}}}\n")
+            } else {
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"ping\"}}\n")
+            };
+            input.push_str(&line);
+            expected_ids.push(serde_json::json!(id));
+        }
+        // Interleave real refreshes among pipelined reads (plus a refresh
+        // notification above): all must exclude every active read.
+        for id in 200..204 {
+            input.push_str(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"refresh_index\",\"arguments\":{{}}}}}}\n"));
+            expected_ids.push(serde_json::json!(id));
+        }
+        input.push_str("{\"jsonrpc\":\"2.0\",\"id\":500,\"method\":\"ping\"}\n");
+        expected_ids.push(serde_json::json!(500));
+        input.push_str("[{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"ping\"}]\n");
+        input.push_str("[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]\n");
+        input.push_str("\n");
+        input.push_str("{not valid json\n");
+
+        let t0 = std::time::Instant::now();
+        let bytes = serve_mcp_stdio_io(
+            &server,
+            std::io::BufReader::new(std::io::Cursor::new(input.as_bytes())),
+            Vec::new(),
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+        let text = String::from_utf8(bytes).unwrap();
+        let mut got_single = std::collections::HashMap::new();
+        let mut got_arrays: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut parse_error_ids = 0;
+        let mut lines_count = 0;
+        for line in text.lines() {
+            lines_count += 1;
+            let v: serde_json::Value = serde_json::from_str(line).expect("each output line is complete JSON");
+            if let Some(arr) = v.as_array() {
+                got_arrays.push(arr.clone());
+            } else if v["id"].is_null() {
+                assert_eq!(v["error"]["code"], -32700, "{v}");
+                parse_error_ids += 1;
+            } else {
+                assert!(got_single.insert(v["id"].clone(), v).is_none(), "duplicate id in output");
+            }
+        }
+        let mut missing: Vec<_> = expected_ids.iter().filter(|id| !got_single.contains_key(*id)).collect();
+        missing.sort_by_key(|v| v.as_u64().unwrap_or(0));
+        assert!(missing.is_empty(), "missing responses for ids {missing:?}");
+        assert_eq!(got_single.len(), expected_ids.len(), "no unexpected ids: keys={:?}", got_single.keys().collect::<Vec<_>>());
+        assert_eq!(got_arrays.len(), 1, "only the non-trivial batch produces an array line");
+        let arr_ids: Vec<&serde_json::Value> = got_arrays[0].iter().map(|r| &r["id"]).collect();
+        assert_eq!(arr_ids, vec![&serde_json::json!(100), &serde_json::json!(101), &serde_json::json!(102)]);
+        assert_eq!(parse_error_ids, 1);
+        assert_eq!(lines_count, expected_ids.len() + 2, "one line per single response + batch line + parse error");
+        let expected_runs: usize = input
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| match serde_json::from_str::<serde_json::Value>(l) {
+                Ok(serde_json::Value::Array(a)) => a.len(),
+                Ok(_) => 1,
+                Err(_) => 0,
+            })
+            .sum();
+        assert_eq!(finished_calls.load(Ordering::Acquire) as usize, expected_runs, "every valid message executed");
+
+        let s = st.0.lock().unwrap();
+        assert_eq!(s.violations, 0, "refreshes excluded from all concurrent reads and writes");
+        assert!(s.forced_out_of_order, "id 2 completed while id 1 was still in flight (real pipelining)");
+        assert_eq!((s.active_reads, s.active_writes), (0, 0));
+        println!("mcp_stdio pipelined {} lines produced {} response lines in {elapsed:?}", input.lines().count(), lines_count);
+    }
+
+    #[test]
+    fn mcp_stdio_eof_waits_for_in_flight_work_and_joins_workers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let entered_block = std::sync::Arc::new(AtomicBool::new(false));
+        let release_block = std::sync::Arc::new(AtomicBool::new(false));
+        let done_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let probe: std::sync::Arc<mcp::CallProbe> = {
+            let entered = entered_block.clone();
+            let release = release_block.clone();
+            let done = done_count.clone();
+            std::sync::Arc::new(move |msg: &serde_json::Value, _write: bool, run: &dyn Fn() -> Option<serde_json::Value>| {
+                let is_block = msg.get("id") == Some(&serde_json::json!("block"));
+                if is_block {
+                    entered.store(true, Ordering::Release);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while !release.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                let out = run();
+                done.fetch_add(1, Ordering::AcqRel);
+                out
+            })
+        };
+        let (_tmp, server) = mcp_stdio_fixture(2, Some(probe));
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":\"block\",\"method\":\"ping\"}\n\
+                     {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\
+                     {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\
+                     {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n";
+
+        std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                serve_mcp_stdio_io(
+                    &server,
+                    std::io::BufReader::new(std::io::Cursor::new(input.as_bytes())),
+                    Vec::new(),
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !entered_block.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(entered_block.load(Ordering::Acquire), "blocked worker entered");
+            // stdin is already at EOF, yet shutdown must wait for in-flight work.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert!(!runner.is_finished(), "server must not exit with a call still in flight");
+            assert!(done_count.load(Ordering::Acquire) < 4);
+            release_block.store(true, Ordering::Release);
+            let bytes = runner.join().unwrap().unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(lines.len(), 4, "all in-flight responses flushed on EOF: {text}");
+            for id in [serde_json::json!("block"), serde_json::json!(1), serde_json::json!(2), serde_json::json!(3)] {
+                assert!(lines.iter().any(|v| v["id"] == id), "missing {id} in {text}");
+            }
+            assert_eq!(done_count.load(Ordering::Acquire), 4, "every call completed before return");
+        });
+    }
+
+    #[test]
+    fn hook_install_propagates_current_and_default_data_dirs_to_non_claude_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("gemini-cfg");
+        let custom = tmp.path().join("custom dd & Bob's $stash");
+        install_hook_clients(&custom, Some("gemini"), false, Some(config_dir.clone()), None, false).unwrap();
+        let read_cmd = || -> String {
+            let text = std::fs::read_to_string(config_dir.join("settings.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["hooks"]["BeforeTool"].as_array().unwrap().iter()
+                .flat_map(|g| g["hooks"].as_array().unwrap())
+                .filter_map(|h| h["command"].as_str())
+                .find(|c| c.contains("hook gemini"))
+                .unwrap()
+                .to_string()
+        };
+        let cmd = read_cmd();
+        assert!(cmd.contains("--data-dir") && cmd.ends_with("hook gemini"), "{cmd}");
+        let dd_fwd = custom.to_string_lossy().replace('\\', "/");
+        assert!(cmd.replace("\\$", "$").replace("''", "'").contains(&dd_fwd), "{cmd}");
+        assert!(hook::is_indexio_hook_command(&cmd, "gemini"));
+
+        let default_like = tmp.path().join("home").join(".indexio");
+        install_hook_clients(&default_like, Some("gemini"), false, Some(config_dir.clone()), None, false).unwrap();
+        let cmd2 = read_cmd();
+        assert!(cmd2.contains("--data-dir"), "default data dir must still be explicit: {cmd2}");
+        assert!(hook::is_indexio_hook_command(&cmd2, "gemini"));
+    }
+
 }
